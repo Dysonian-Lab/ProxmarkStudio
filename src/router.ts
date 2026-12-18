@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import HomeView from '@/views/HomeView.vue'
+import GuiView from '@/views/GuiView.vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useFirmwareStore } from '@/stores/firmware'
 import { useToastStore } from '@/stores/toast'
@@ -25,6 +26,12 @@ export const router = createRouter({
       name: 'settings',
       component: () => import('@/views/SettingsView.vue'),
       meta: { title: 'nav.settings' },
+    },
+    {
+      path: '/gui',
+      name: 'gui',
+      component: () => import('@/views/GuiView.vue'),
+      meta: { title: 'nav.gui' },
     },
     {
       path: '/terminal',
@@ -58,9 +65,9 @@ router.beforeEach((to) => {
   return false
 })
 
-export type TabRoute = 'home' | 'files' | 'settings'
+export type TabRoute = 'home' | 'files' | 'settings' | 'gui'
 
-const tabRoutes = new Set<string>(['home', 'files', 'settings'])
+const tabRoutes = new Set<string>(['home', 'files', 'settings', 'gui'])
 let lastTab: TabRoute = 'home'
 let lastBackAt = 0
 const EXIT_WINDOW_MS = 2000
@@ -93,6 +100,7 @@ declare global {
  * never walks the tab history: the first press asks for confirmation and a
  * second press within two seconds closes the app. From an auxiliary page back
  * returns to the tab that opened it.
+ * For /gui route with sub-screen (scan/advanced/saved/history), back goes to GUI menu.
  */
 export function installBackHandler() {
   if (typeof window === 'undefined') return
@@ -100,6 +108,15 @@ export function installBackHandler() {
   const toast = useToastStore()
   window.__pm3HandleBack = () => {
     const current = router.currentRoute.value
+    
+    // Handle GUI sub-screens: back goes to GUI menu
+    if (current.path === '/gui') {
+      const guiHandleBack = (window as any).__pm3GuiHandleBack
+      if (typeof guiHandleBack === 'function') {
+        return guiHandleBack()
+      }
+    }
+    
     if (isTabRoute(current.name)) {
       const now = Date.now()
       if (now - lastBackAt > EXIT_WINDOW_MS) {
@@ -120,6 +137,7 @@ const viewPreloaders = [
   () => import('@/views/SettingsView.vue'),
   () => import('@/views/TerminalView.vue'),
   () => import('@/views/FlashView.vue'),
+  () => import('@/views/GuiView.vue'),
 ]
 
 let viewsPreloaded = false

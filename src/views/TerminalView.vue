@@ -22,11 +22,13 @@ import { useSettingsStore } from '@/stores/settings'
 import { useToastStore } from '@/stores/toast'
 import { executeStream, sendInput } from '@/services/pm3'
 import { copyText, errorMessage } from '@/utils/format'
+import { useGuiStore } from '@/stores/gui'
 
 const router = useRouter()
 const connection = useConnectionStore()
 const settings = useSettingsStore()
 const toast = useToastStore()
+const gui = useGuiStore()
 
 const terminalHost = ref<HTMLDivElement | null>(null)
 const terminalPage = ref<HTMLDivElement | null>(null)
@@ -477,6 +479,13 @@ async function runCommand(command: string) {
   colorPending = ''
   let endedWithNewline = false
 
+  if (!gui.acquireCommandLock()) {
+    running.value = false
+    term.writeln(`\x1b[33m${settings.t('terminal.runningBlocked')}\x1b[0m`)
+    writePrompt()
+    return
+  }
+
   try {
     await executeStream(normalized, (chunk) => {
       endedWithNewline = chunk.endsWith('\n')
@@ -496,6 +505,7 @@ async function runCommand(command: string) {
       await connection.refreshSession()
     }
   } finally {
+    gui.releaseCommandLock()
     running.value = false
     runningBuffer = ''
     colorPending = ''

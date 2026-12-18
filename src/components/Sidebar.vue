@@ -8,6 +8,7 @@ import {
   Github,
   Home,
   Languages,
+  LayoutDashboard,
   Palette,
   Settings,
   Terminal,
@@ -29,6 +30,7 @@ const platform = usePlatformStore()
 const navItems = computed(() => [
   { name: 'home', to: '/', label: settings.t('nav.home'), icon: Home },
   { name: 'files', to: '/files', label: settings.t('nav.files'), icon: FolderOpen },
+  { name: 'gui', to: '/gui', label: settings.t('nav.gui'), icon: LayoutDashboard },
   { name: 'settings', to: '/settings', label: settings.t('nav.settings'), icon: Settings },
 ])
 

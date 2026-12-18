@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { FolderOpen, Home, Settings } from 'lucide-vue-next'
+import { FolderOpen, Home, LayoutDashboard, Settings } from 'lucide-vue-next'
 import { useSettingsStore } from '@/stores/settings'
 
 const route = useRoute()
@@ -10,6 +10,7 @@ const settings = useSettingsStore()
 const items = computed(() => [
   { name: 'home', to: '/', label: settings.t('nav.home'), icon: Home },
   { name: 'files', to: '/files', label: settings.t('nav.files'), icon: FolderOpen },
+  { name: 'gui', to: '/gui', label: settings.t('nav.gui'), icon: LayoutDashboard },
   { name: 'settings', to: '/settings', label: settings.t('nav.settings'), icon: Settings },
 ])
 </script>
