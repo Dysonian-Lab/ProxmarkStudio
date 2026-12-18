@@ -36,14 +36,17 @@ export interface SavedCard {
 // Availability per found step
 // ---------------------------------------------------------------------------
 
-function lfActions(): Record<ActionId, ActionAvailability> {
+function lfActions(idUid?: string | null): Record<ActionId, ActionAvailability> {
+  const hasValidId = idUid !== null && idUid !== undefined && idUid !== '' && /^[0-9A-Fa-f]{10}$/i.test(idUid)
   return {
     save: { available: true, reason: null },
     read: { available: false, reason: 'No dedicated read/dump command verified for EM410x' },
     write: { available: true, reason: null },
     verify: { available: true, reason: null },
     erase: { available: false, reason: 'EM410x source cards cannot be erased' },
-    emulate: { available: true, reason: null },
+    emulate: hasValidId
+      ? { available: true, reason: null }
+      : { available: false, reason: 'Invalid or missing EM 410x ID - cannot simulate' },
     load: { available: true, reason: null },
   }
 }
@@ -128,6 +131,7 @@ function felicaActions(): Record<ActionId, ActionAvailability> {
 export function getActionAvailability(
   foundStep: ScanStepId | null,
   isT55xxSource: boolean = false,
+  idUid?: string | null,
 ): Record<ActionId, ActionAvailability> {
   if (!foundStep) {
     return {
@@ -143,7 +147,7 @@ export function getActionAvailability(
 
   switch (foundStep) {
     case 'lfSearch':
-      return lfActions()
+      return lfActions(idUid)
     case 't55xx':
       return t55xxActions(isT55xxSource)
     case 'em4x05':
@@ -360,7 +364,7 @@ export async function runAction(
   loadedCardIdUid?: string | null,
 ): Promise<ActionResult> {
   const store = useGuiStore()
-  const availability = getActionAvailability(foundStep, foundStep === 't55xx' && !loadedCardIdUid)
+  const availability = getActionAvailability(foundStep, foundStep === 't55xx' && !loadedCardIdUid, loadedCardIdUid)
   const avail = availability[action]
 
   if (!avail?.available) {

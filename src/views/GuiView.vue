@@ -84,9 +84,6 @@ function handleBack() {
 onMounted(() => {
   gui.loadPersistedData()
   resetToMenu()
-  
-  // Listen for custom back events from router or Android
-  window.addEventListener('pm3-gui-back', handleBack)
 })
 
 onActivated(() => {
@@ -98,10 +95,6 @@ watch(() => route.path, (newPath) => {
   if (newPath === '/gui') {
     resetToMenu()
   }
-})
-
-onUnmounted(() => {
-  window.removeEventListener('pm3-gui-back', handleBack)
 })
 
 // Expose handleBack for external callers (e.g., router back handler)
@@ -145,7 +138,7 @@ const actionAvailability = computed(() => {
   const foundStep = effectiveFoundStep.value
   const isT55xxSource = foundStep === 't55xx' && !gui.loadedCard
   const isLoadedCard = !!gui.loadedCard
-  const avail = getActionAvailability(foundStep, isT55xxSource)
+  const avail = getActionAvailability(foundStep, isT55xxSource, effectiveIdUid.value)
   
   // Never re-save a loaded card as new entry
   if (isLoadedCard) {
@@ -161,7 +154,7 @@ const actionAvailability = computed(() => {
 const actionReason = (action: ActionId): string | null => {
   const foundStep = effectiveFoundStep.value
   const isT55xxSource = foundStep === 't55xx' && !gui.loadedCard
-  const avail = getActionAvailability(foundStep, isT55xxSource)
+  const avail = getActionAvailability(foundStep, isT55xxSource, effectiveIdUid.value)
   return avail[action]?.reason ?? null
 }
 
@@ -781,246 +774,186 @@ onMounted(() => {
   gui.loadPersistedData()
 })
 
-// Advanced panel commands
-interface AdvancedCommand {
+// Advanced panel tabs — Phos5GUI ground truth, exact 21 tab names/order
+type AdvancedTabId =
+  | '14b' | '15693' | 'felica' | 'iclass' | 'ics' | 'legic'
+  | 'mfview' | 'calypso' | 'desfire' | 'thinfilm' | 'mad' | 'nfc'
+  | 'mfu' | 'emrtd' | 'smartcard' | 'antifuzz' | 't55xx' | 'trace'
+  | 'script' | 'firmware' | 'antenna'
+
+interface AdvancedTabCommand {
   id: string
   label: string
   command: string
-  category: 'lf' | 'hf' | 'emu' | 'pm5'
   available: boolean
   reason: string | null
-  source: string
 }
 
-const advancedCommands = computed<AdvancedCommand[]>(() => {
-  const foundStep = effectiveFoundStep.value
-  const cmds: AdvancedCommand[] = []
+interface AdvancedTabPanel {
+  id: AdvancedTabId
+  label: string
+  commands: AdvancedTabCommand[]
+}
 
-  // LF commands
-  cmds.push({
-    id: 'lf-search',
-    label: 'LF Search',
-    command: 'lf search',
-    category: 'lf',
-    available: true,
-    reason: null,
-    source: '',
-  })
-  cmds.push({
-    id: 'lf-t55xx-detect',
-    label: 'T55xx Detect',
-    command: 'lf t55xx detect',
-    category: 'lf',
-    available: true,
-    reason: null,
-    source: '',
-  })
-  cmds.push({
-    id: 'lf-t55xx-dump',
-    label: 'T55xx Dump',
-    command: 'lf t55xx dump',
-    category: 'lf',
-    available: foundStep === 't55xx',
-    reason: foundStep === 't55xx' ? null : 'Requires T55xx card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'lf-t55xx-wipe',
-    label: 'T55xx Wipe',
-    command: 'lf t55xx wipe',
-    category: 'lf',
-    available: foundStep === 't55xx',
-    reason: foundStep === 't55xx' ? null : 'Requires T55xx card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'lf-em4305-dump',
-    label: 'EM4305 Dump',
-    command: 'lf em 4x05 dump',
-    category: 'lf',
-    available: foundStep === 'em4x05',
-    reason: foundStep === 'em4x05' ? null : 'Requires EM4305 card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'lf-em4305-wipe',
-    label: 'EM4305 Wipe',
-    command: 'lf em 4x05 wipe',
-    category: 'lf',
-    available: false,
-    reason: 'EM4305 wipe not supported in client',
-    source: '',
-  })
-  cmds.push({
-    id: 'lf-em4305-info',
-    label: 'EM4305 Info',
-    command: 'lf em 4x05 info',
-    category: 'lf',
-    available: foundStep === 'em4x05',
-    reason: foundStep === 'em4x05' ? null : 'Requires EM4305 card detection',
-    source: '',
-  })
+const ADVANCED_TABS: AdvancedTabPanel[] = [
+  // 14B — ISO 14443-B
+  {
+    id: '14b',
+    label: '14B',
+    commands: [
+      { id: 'hf-14a-info', label: '14a Info', command: 'hf 14a info', available: true, reason: null },
+    ],
+  },
+  // 15693 — ISO 15693
+  {
+    id: '15693',
+    label: '15693',
+    commands: [],
+  },
+  // Felica
+  {
+    id: 'felica',
+    label: 'Felica',
+    commands: [
+      { id: 'hf-felica-reader', label: 'Felica Reader', command: 'hf felica reader', available: true, reason: null },
+      { id: 'hf-felica-dump', label: 'Felica Dump', command: 'hf felica dump', available: true, reason: null },
+      { id: 'hf-felica-sim', label: 'Felica Sim', command: 'hf felica sim -f felica-dump.bin', available: true, reason: null },
+    ],
+  },
+  // iCLASS
+  {
+    id: 'iclass',
+    label: 'iCLASS',
+    commands: [
+      { id: 'hf-iclass-dump', label: 'iCLASS Dump', command: 'hf iclass dump', available: true, reason: null },
+    ],
+  },
+  // ICS DECODER (tab #5)
+  {
+    id: 'ics',
+    label: 'ICS DECODER',
+    commands: [
+      { id: 'ics-who', label: 'Who', command: 'pm5 icsd who', available: true, reason: null },
+      { id: 'ics-rd-b', label: 'RD -b', command: 'pm5 icsd rd -b', available: true, reason: null },
+      { id: 'ics-status', label: 'STATUS', command: 'pm5 icsd raw STATUS', available: false, reason: 'pm5 icsd raw STATUS not verified in client' },
+      { id: 'ics-clear', label: 'CLEAR', command: 'pm5 icsd clear', available: false, reason: 'pm5 icsd clear not verified in client' },
+      { id: 'ics-bits', label: 'BITS', command: 'pm5 icsd bits', available: false, reason: 'pm5 icsd bits not verified in client' },
+      { id: 'ics-brute', label: 'BRUTE', command: 'pm5 icsd brute', available: false, reason: 'pm5 icsd brute not verified in client' },
+      { id: 'ics-help', label: 'HELP', command: 'pm5 icsd help', available: false, reason: 'pm5 icsd help not verified in client' },
+    ],
+  },
+  // LEGIC
+  {
+    id: 'legic',
+    label: 'LEGIC',
+    commands: [],
+  },
+  // Mifare View
+  {
+    id: 'mfview',
+    label: 'Mifare View',
+    commands: [],
+  },
+  // Calypso
+  {
+    id: 'calypso',
+    label: 'Calypso',
+    commands: [],
+  },
+  // DESFire
+  {
+    id: 'desfire',
+    label: 'DESFire',
+    commands: [
+      { id: 'hf-mfdes-info', label: 'DESFire Info', command: 'hf mfdes info', available: true, reason: null },
+    ],
+  },
+  // ThinFilm
+  {
+    id: 'thinfilm',
+    label: 'ThinFilm',
+    commands: [],
+  },
+  // MAD
+  {
+    id: 'mad',
+    label: 'MAD',
+    commands: [],
+  },
+  // NFC
+  {
+    id: 'nfc',
+    label: 'NFC',
+    commands: [],
+  },
+  // MFU
+  {
+    id: 'mfu',
+    label: 'MFU',
+    commands: [
+      { id: 'hf-mfu-dump', label: 'Ultralight Dump', command: 'hf mfu dump', available: true, reason: null },
+      { id: 'hf-mfu-info', label: 'Ultralight Info', command: 'hf mfu info', available: true, reason: null },
+    ],
+  },
+  // eMRTD
+  {
+    id: 'emrtd',
+    label: 'eMRTD',
+    commands: [],
+  },
+  // Smart
+  {
+    id: 'smartcard',
+    label: 'Smart',
+    commands: [],
+  },
+  // Antifuzz
+  {
+    id: 'antifuzz',
+    label: 'Antifuzz',
+    commands: [],
+  },
+  // T55xx
+  {
+    id: 't55xx',
+    label: 'T55xx',
+    commands: [
+      { id: 'lf-t55xx-detect', label: 'T55xx Detect', command: 'lf t55xx detect', available: true, reason: null },
+      { id: 'lf-t55xx-dump', label: 'T55xx Dump', command: 'lf t55xx dump', available: true, reason: null },
+      { id: 'lf-t55xx-wipe', label: 'T55xx Wipe', command: 'lf t55xx wipe', available: true, reason: null },
+    ],
+  },
+  // Trace
+  {
+    id: 'trace',
+    label: 'Trace',
+    commands: [],
+  },
+  // Lua Scripts
+  {
+    id: 'script',
+    label: 'Lua Scripts',
+    commands: [],
+  },
+  // Firmware
+  {
+    id: 'firmware',
+    label: 'Firmware',
+    commands: [],
+  },
+  // Antenna & Tuning
+  {
+    id: 'antenna',
+    label: 'Antenna & Tuning',
+    commands: [],
+  },
+]
 
-  // HF commands
-  cmds.push({
-    id: 'hf-search',
-    label: 'HF Search',
-    command: 'hf search',
-    category: 'hf',
-    available: true,
-    reason: null,
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-14a-info',
-    label: '14a Info',
-    command: 'hf 14a info',
-    category: 'hf',
-    available: true,
-    reason: null,
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-mf-info',
-    label: 'MIFARE Info',
-    command: 'hf mf info',
-    category: 'hf',
-    available: true,
-    reason: null,
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-mf-dump',
-    label: 'MIFARE Dump',
-    command: 'hf mf dump',
-    category: 'hf',
-    available: foundStep === 'hfSearch',
-    reason: foundStep === 'hfSearch' ? null : 'Requires HF card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-mf-autopwn',
-    label: 'MIFARE Autopwn',
-    command: 'hf mf autopwn',
-    category: 'hf',
-    available: foundStep === 'hfSearch',
-    reason: foundStep === 'hfSearch' ? null : 'Requires HF card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-mfu-dump',
-    label: 'Ultralight Dump',
-    command: 'hf mfu dump',
-    category: 'hf',
-    available: foundStep === 'hfSearch',
-    reason: foundStep === 'hfSearch' ? null : 'Requires HF card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-mfu-info',
-    label: 'Ultralight Info',
-    command: 'hf mfu info',
-    category: 'hf',
-    available: true,
-    reason: null,
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-iclass-dump',
-    label: 'iCLASS Dump',
-    command: 'hf iclass dump',
-    category: 'hf',
-    available: foundStep === 'hfSearch',
-    reason: foundStep === 'hfSearch' ? null : 'Requires HF card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-iclass-info',
-    label: 'iCLASS Info',
-    command: 'hf iclass info',
-    category: 'hf',
-    available: true,
-    reason: null,
-    source: '',
-  })
-  cmds.push({
-    id: 'hf-mfdes-info',
-    label: 'DESFire Info',
-    command: 'hf mfdes info',
-    category: 'hf',
-    available: true,
-    reason: null,
-    source: '',
-  })
+const activeTab = ref<AdvancedTabId>('14b')
 
-  // Emulation commands
-  cmds.push({
-    id: 'emu-lf-sim',
-    label: 'LF Sim',
-    command: 'lf sim <uid>',
-    category: 'emu',
-    available: foundStep === 'lfSearch',
-    reason: foundStep === 'lfSearch' ? null : 'Requires LF card with EM 410x ID',
-    source: '',
-  })
-  cmds.push({
-    id: 'emu-hf-mf-sim',
-    label: 'MIFARE Sim',
-    command: 'hf mf sim --1k',
-    category: 'emu',
-    available: foundStep === 'hfSearch',
-    reason: foundStep === 'hfSearch' ? null : 'Requires HF card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'emu-hf-mfu-sim',
-    label: 'Ultralight Sim',
-    command: 'hf mfu sim',
-    category: 'emu',
-    available: foundStep === 'hfSearch',
-    reason: foundStep === 'hfSearch' ? null : 'Requires HF card detection',
-    source: '',
-  })
-  cmds.push({
-    id: 'emu-hf-iclass-sim',
-    label: 'iCLASS Sim',
-    command: 'hf iclass sim -f <file>',
-    category: 'emu',
-    available: foundStep === 'hfSearch',
-    reason: foundStep === 'hfSearch' ? null : 'Requires HF card detection + dump file',
-    source: '',
-  })
-  cmds.push({
-    id: 'emu-hf-felica-sim',
-    label: 'FeliCa Sim',
-    command: 'hf felica sim -f <file>',
-    category: 'emu',
-    available: foundStep === 'felica',
-    reason: foundStep === 'felica' ? null : 'Requires FeliCa detection + dump file',
-    source: '',
-  })
-
-  // PM5 / ICS (verified in custom embedded client)
-  cmds.push({
-    id: 'pm5-icsd-who',
-    label: 'PM5 ICSD Who',
-    command: 'pm5 icsd who',
-    category: 'pm5',
-    available: true,
-    reason: null,
-    source: '',
-  })
-  cmds.push({
-    id: 'pm5-icsd-rd-b',
-    label: 'PM5 ICSD Rd -b',
-    command: 'pm5 icsd rd -b',
-    category: 'pm5',
-    available: true,
-    reason: null,
-    source: '',
-  })
-
-  return cmds
+const activeTabCommands = computed(() => {
+  const tab = ADVANCED_TABS.find((t) => t.id === activeTab.value)
+  return tab ? tab.commands : []
 })
 
 </script>
@@ -1193,14 +1126,14 @@ const advancedCommands = computed<AdvancedCommand[]>(() => {
               {{ action === 'emulate' && gui.emulating ? settings.t('common.stop') : actionLabel(action) }}
             </button>
           </div>
+        </div>
 
-          <!-- Loaded card indicator -->
-          <span v-if="gui.loadedCard" class="loaded-badge">
-            {{ settings.t('gui.cardLoaded') }}: {{ gui.loadedCard.name }}{{ gui.loadedCard.idUid ? ` (${gui.loadedCard.idUid.substring(0, 8).toUpperCase()})` : '' }}
-            <button class="btn btn--ghost btn--sm" @click="clearLoadedCard">
-              <X :size="12" />
-            </button>
-          </span>
+        <!-- Loaded card indicator (full-width own line) -->
+        <div v-if="gui.loadedCard" class="loaded-badge">
+          {{ settings.t('gui.cardLoaded') }}: {{ gui.loadedCard.name }}{{ gui.loadedCard.idUid ? ` (${gui.loadedCard.idUid})` : '' }}
+          <button class="btn btn--ghost btn--sm" @click="clearLoadedCard">
+            <X :size="12" />
+          </button>
         </div>
 
         <div v-if="effectiveScanResult" class="scan-result">
@@ -1250,27 +1183,47 @@ const advancedCommands = computed<AdvancedCommand[]>(() => {
           </div>
         </div>
 
-        <div class="advanced-grid">
-          <div v-for="group of ['lf', 'hf', 'emu', 'pm5']" :key="group" class="advanced-group">
-            <h3 class="advanced-group__title">{{ group.toUpperCase() }}</h3>
-            <div class="advanced-group__grid">
-              <button
-                v-for="cmd in advancedCommands.filter((c: AdvancedCommand) => c.category === group)"
-                :key="cmd.id"
-                class="advanced-btn"
-                :class="{
-                  'advanced-btn--disabled': !cmd.available,
-                  'advanced-btn--pm5': cmd.category === 'pm5',
-                }"
-                :disabled="!cmd.available || actionRunning || actionDisabled || gui.commandBusy"
-                :title="cmd.reason || cmd.source"
-                @click="!cmd.available ? null : runAdvanced(cmd.command)"
-              >
-                <span class="advanced-btn__label">{{ cmd.label }}</span>
-                <span class="advanced-btn__command mono">{{ cmd.command }}</span>
-                <span v-if="cmd.reason && !cmd.available" class="advanced-btn__reason">{{ cmd.reason }}</span>
-              </button>
-            </div>
+        <!-- Tab buttons (Phos5GUI ground truth order) -->
+        <div class="advanced-tabs">
+          <button
+            v-for="tab of ADVANCED_TABS"
+            :key="tab.id"
+            class="advanced-tab-btn"
+            :class="{ 'advanced-tab-btn--active': activeTab === tab.id }"
+            :disabled="tab.commands.length === 0"
+            @click="activeTab = tab.id"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+
+        <!-- Active tab panel -->
+        <div class="advanced-tab-panel">
+          <!-- ICS DECODER hint -->
+          <div v-if="activeTab === 'ics'" class="ics-decoder-hint">
+            ICS DECODER — pm5 icsd who / rd -b verified. Other icsd commands disabled: not verified in client.
+          </div>
+
+          <!-- Empty tab explanation -->
+          <div v-if="activeTabCommands.length === 0" class="advanced-empty">
+            <p>No verified commands for this tab.</p>
+          </div>
+
+          <!-- Command buttons for active tab -->
+          <div v-else class="advanced-command-grid">
+            <button
+              v-for="cmd in activeTabCommands"
+              :key="cmd.id"
+              class="advanced-btn"
+              :class="{ 'advanced-btn--disabled': !cmd.available }"
+              :disabled="!cmd.available || actionRunning || actionDisabled || gui.commandBusy"
+              :title="cmd.reason || ''"
+              @click="cmd.available ? runAdvanced(cmd.command) : null"
+            >
+              <span class="advanced-btn__label">{{ cmd.label }}</span>
+              <span class="advanced-btn__command mono">{{ cmd.command }}</span>
+              <span v-if="cmd.reason && !cmd.available" class="advanced-btn__reason">{{ cmd.reason }}</span>
+            </button>
           </div>
         </div>
 
@@ -1696,10 +1649,9 @@ const advancedCommands = computed<AdvancedCommand[]>(() => {
 }
 
 .action-buttons {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
   gap: 6px;
-  flex: 1;
   min-width: 0;
 }
 
@@ -1707,10 +1659,13 @@ const advancedCommands = computed<AdvancedCommand[]>(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-left: auto;
   font-size: 10px;
   font-weight: 500;
   color: var(--success);
+  width: 100%;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
 }
 
 .verify-result {
@@ -1873,6 +1828,86 @@ const advancedCommands = computed<AdvancedCommand[]>(() => {
 .advanced-btn--disabled {
   border-color: var(--border);
   color: var(--muted);
+}
+
+/* Advanced tab navigation */
+.advanced-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+  overflow-x: auto;
+}
+
+.advanced-tab-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text-soft);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all var(--transition);
+}
+
+.advanced-tab-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--panel-hover);
+  color: var(--text);
+}
+
+.advanced-tab-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.advanced-tab-btn--active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--text);
+}
+
+/* Active tab panel */
+.advanced-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.advanced-command-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.advanced-empty {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-inset);
+}
+
+.advanced-empty p {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.ics-decoder-hint {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-inset);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-soft);
 }
 
 .advanced-btn__label {
