@@ -216,7 +216,7 @@ export function buildActionCommand(
         case 'verify':
           return 'lf search'
         case 'emulate':
-          return uid ? `lf sim ${uid}` : null
+          return uid ? `lf em 410x sim --id ${uid}` : null
         default:
           return null
       }
@@ -388,7 +388,16 @@ export async function runAction(
     }
   }
 
-  const locked = store.acquireCommandLock()
+  let mySessionId: number | null = null
+  let myToken: number
+  if (action === 'emulate') {
+    mySessionId = store.nextEmulateSessionId()
+    myToken = mySessionId
+  } else {
+    myToken = store.nextCommandToken()
+  }
+
+  const locked = store.acquireCommandLock(myToken)
   if (!locked) {
     return {
       action,
@@ -421,17 +430,24 @@ export async function runAction(
       throw new Error('Cancelled by user')
     }
 
-    const { output, timedOut } = await runCommandWithTimeout(command, 15000)
-    collected = output
-
-    if (store.cancelRequested) {
-      store.setCancelRequested(false)
-      throw new Error('Cancelled by user')
-    }
-
     if (action === 'emulate') {
-      // For emulate, wait for stream to settle (either completes or stopEmulate resolves)
+      // Emulate (lf sim) is a long-running command. Run without the short-command
+      // timeout; it is stopped by stopEmulate() via sendInput('\x03'). Do NOT use
+      // runCommandWithTimeout here: its await underlyingSettled on timeout hangs
+      // forever because lf sim never completes on its own.
+      await executeStream(command, (chunk) => {
+        collected += chunk
+      })
+      // Stream settled (lf sim completed or was stopped via Ctrl+C)
       markEmulateSettled()
+    } else {
+      const { output, timedOut } = await runCommandWithTimeout(command, 15000)
+      collected = output
+
+      if (store.cancelRequested) {
+        store.setCancelRequested(false)
+        throw new Error('Cancelled by user')
+      }
     }
 
     // Set completed feedback
@@ -452,6 +468,9 @@ export async function runAction(
     }
   } catch (e) {
     const errorMsg = e instanceof Error ? e.message : String(e)
+    if (action === 'emulate') {
+      markEmulateSettled()
+    }
     store.setActionFeedback({
       action,
       status: 'failed',
@@ -468,11 +487,16 @@ export async function runAction(
     }
   } finally {
     if (action === 'emulate') {
-      // For emulate, lock is released after stream settles or stop timeout
-      store.setEmulating(false)
+      // Only clear emulating if this session is still current; a later
+      // EMULATE session may have started while this executeStream was pending.
+      if (store.emulateSessionId === mySessionId) {
+        store.setEmulating(false)
+      }
     }
-    if (locked && action !== 'emulate') {
-      store.releaseCommandLock()
+    if (locked) {
+      // Session-bound release: only release if we still own the lock.
+      // stopEmulate timeout may have already released it for this session.
+      store.releaseCommandLock(myToken)
     }
   }
 }
@@ -484,9 +508,12 @@ export async function runAction(
 export async function stopEmulate(): Promise<void> {
   const store = useGuiStore()
 
-  if (!store.emulating) {
+  if (!store.emulating || store.cancelRequested) {
     return
   }
+
+  // Record which EMULATE session is being stopped, for session-bound lock release
+  store.stoppedSessionId = store.emulateSessionId
 
   store.setActionFeedback({
     action: 'emulate',
@@ -519,9 +546,9 @@ export async function stopEmulate(): Promise<void> {
       output: '',
       error: 'Stop unverified - command may still be running. Restart the app to recover.',
     })
-    // Keep lock held, keep emulating true to disable buttons
-    store.setEmulating(true)
-    // Do NOT release lock - keep it held
+    // Release lock and stop emulating so SCAN and other actions work immediately after Stop
+    store.setEmulating(false)
+    store.releaseCommandLock(store.stoppedSessionId)
     return
   }
 
@@ -534,12 +561,13 @@ export async function stopEmulate(): Promise<void> {
     error: null,
   })
   store.setEmulating(false)
-  store.releaseCommandLock()
+  // Do NOT release command lock here — runAction finally owns release for
+  // this EMULATE session. stopEmulate timeout path already released if needed.
 }
 
-// ---------------------------------------------------------------------------
-// Save — stores last scan result locally with name, date, raw output
-// ---------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // Save — stores last scan result locally with name, date, raw output
+  // ---------------------------------------------------------------------------
 
 export function saveCard(
   name: string,
@@ -595,7 +623,8 @@ export async function runVerify(
   }
 
   const store = useGuiStore()
-  const locked = store.acquireCommandLock()
+  const verifyToken = store.nextCommandToken()
+  const locked = store.acquireCommandLock(verifyToken)
   if (!locked) {
     return { pass: false, expected, actual: null, output: 'A command is already running' }
   }
@@ -644,7 +673,7 @@ export async function runVerify(
     }
   } finally {
     if (locked) {
-      store.releaseCommandLock()
+      store.releaseCommandLock(verifyToken)
     }
   }
 }

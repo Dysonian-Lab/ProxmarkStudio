@@ -479,7 +479,8 @@ async function runCommand(command: string) {
   colorPending = ''
   let endedWithNewline = false
 
-  if (!gui.acquireCommandLock()) {
+  const terminalToken = gui.nextCommandToken()
+  if (!gui.acquireCommandLock(terminalToken)) {
     running.value = false
     term.writeln(`\x1b[33m${settings.t('terminal.runningBlocked')}\x1b[0m`)
     writePrompt()
@@ -505,7 +506,7 @@ async function runCommand(command: string) {
       await connection.refreshSession()
     }
   } finally {
-    gui.releaseCommandLock()
+    gui.releaseCommandLock(terminalToken)
     running.value = false
     runningBuffer = ''
     colorPending = ''

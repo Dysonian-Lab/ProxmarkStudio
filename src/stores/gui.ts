@@ -45,6 +45,11 @@ export interface ActionFeedback {
 export const useGuiStore = defineStore('gui', () => {
   const commandBusy = ref(false)
   const cancelRequested = ref(false)
+  const commandToken = ref(0)
+  const emulateSessionId = ref(0)
+  const commandLockOwner = ref<number | null>(null)
+  const stoppedSessionId = ref<number | null>(null)
+  const stopping = ref(false)
   const scanResult = ref<ScanResult | null>(null)
   const actionResult = ref<ActionResult | null>(null)
   const actionFeedback = ref<ActionFeedback>({
@@ -111,14 +116,32 @@ export const useGuiStore = defineStore('gui', () => {
     }
   }
 
-  function acquireCommandLock(): boolean {
+  function nextEmulateSessionId(): number {
+    emulateSessionId.value++
+    return emulateSessionId.value
+  }
+
+  function nextCommandToken(): number {
+    commandToken.value++
+    return commandToken.value
+  }
+
+  function acquireCommandLock(ownerId: number | null = null): boolean {
     if (commandBusy.value) return false
     commandBusy.value = true
+    commandLockOwner.value = ownerId
     return true
   }
 
-  function releaseCommandLock(): void {
-    commandBusy.value = false
+  function releaseCommandLock(ownerId: number): void {
+    if (commandLockOwner.value !== null && commandLockOwner.value === ownerId) {
+      commandBusy.value = false
+      commandLockOwner.value = null
+    }
+  }
+
+  function setStopping(value: boolean) {
+    stopping.value = value
   }
 
   function setCancelRequested(value: boolean) {
@@ -217,6 +240,11 @@ export const useGuiStore = defineStore('gui', () => {
   return {
     commandBusy,
     cancelRequested,
+    commandToken,
+    emulateSessionId,
+    commandLockOwner,
+    stoppedSessionId,
+    stopping,
     scanResult,
     actionResult,
     actionFeedback,
@@ -229,6 +257,9 @@ export const useGuiStore = defineStore('gui', () => {
     persistenceError,
     acquireCommandLock,
     releaseCommandLock,
+    nextEmulateSessionId,
+    nextCommandToken,
+    setStopping,
     setCancelRequested,
     clearScan,
     setScanResult,

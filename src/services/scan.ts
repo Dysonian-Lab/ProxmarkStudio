@@ -182,7 +182,8 @@ export async function runScan(onProgress?: (progress: ScanProgress) => void): Pr
   let overallStatus: ScanResult['status'] = 'not-found'
   let cancelled = false
 
-  const locked = store.acquireCommandLock()
+  const scanToken = store.nextCommandToken()
+  const locked = store.acquireCommandLock(scanToken)
   if (!locked) {
     for (const step of steps) {
       step.status = 'skipped'
@@ -261,7 +262,7 @@ export async function runScan(onProgress?: (progress: ScanProgress) => void): Pr
     }
   } finally {
     if (locked) {
-      store.releaseCommandLock()
+      store.releaseCommandLock(scanToken)
     }
   }
 
