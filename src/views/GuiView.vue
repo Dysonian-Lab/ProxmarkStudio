@@ -818,6 +818,12 @@ function goHome() {
 }
 
 function setScreen(screenName: GuiScreen) {
+  // Clear stale Advanced/iCLASS raw output when entering SCAN so it never
+  // appears above scan actions.
+  if (screenName === 'scan') {
+    advancedOutput.value = null
+    gui.setActionFeedback({ action: null, status: 'idle', command: '', output: '', error: null })
+  }
   gui.setScreen(screenName)
 }
 
@@ -946,6 +952,16 @@ async function runAdvancedWithInputs(tabId: string, command: string, inputIds: s
 
     advancedOutput.value = preserveOutput ? priorAdvancedOutput : collected
     bruteCommandOutput.value = preserveOutput ? collected : null
+    // Persist ICS decoded fields across output-pane clearing (RD updates, CLEAR wipes).
+    if (finalCommand === 'pm5 icsd rd -b') {
+      updateIcsDecoded(collected)
+    } else if (finalCommand === 'pm5 icsd clear') {
+      icsDecoded.value = null
+    }
+    // Persist iCLASS decoded info across output-pane clearing.
+    if (finalCommand === 'hf iclass info' || finalCommand.startsWith('hf iclass rdbl')) {
+      updateIclassDecoded(collected)
+    }
     if (failed) {
       gui.setActionFeedback({ action: null, status: 'failed', command: finalCommand, output: collected, error: 'Command reported failure' })
       gui.addHistoryEntry({ name: 'ADVANCED', type: 'advanced', command: finalCommand, output: collected, status: 'failed' })
@@ -1021,17 +1037,13 @@ const ADVANCED_TABS: AdvancedTabPanel[] = [
       { id: 'hf-iclass-dump-custom', label: 'Dump with custom key', command: 'hf iclass dump -k {customKey}', available: true, reason: null, inputIds: ['customKey'], group: 'fallback', preserveOutput: false },
       { id: 'hf-iclass-retry-read', label: 'Retry Read', command: 'hf iclass info', available: true, reason: null, inputIds: [], group: 'fallback', preserveOutput: false },
     ],
-    parsedFieldKeys: ['csn', 'card type', 'credential', 'fc', 'id'],
+    parsedFieldKeys: ['csn', 'card type', 'credential'],
   },
   // 5 — ICS DECODER
   {
     id: 'ics',
     label: 'ICS DECODER',
     inputs: [
-      { id: 'nikolaMode', label: 'Nikola mode', type: 'select', defaultValue: 'off', options: [
-        { label: 'OFF (DIY passthrough)', value: 'off' },
-        { label: 'ON (ARM/READ)', value: 'on' },
-      ] },
       { id: 'icsFilePath', label: 'File path', type: 'text', placeholder: 'e.g. ics/capture.txt' },
     ],
     commands: [
@@ -1077,9 +1089,9 @@ const ADVANCED_TABS: AdvancedTabPanel[] = [
     label: 'Calypso',
     inputs: [],
     commands: [
-      { id: 'calypso-info', label: 'hf calypso info', command: 'hf calypso info', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
-      { id: 'calypso-list', label: 'hf calypso list', command: 'hf calypso list', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
-      { id: 'calypso-dump', label: 'hf calypso dump', command: 'hf calypso dump', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
+      { id: 'calypso-info', label: 'Info', command: 'hf calypso info', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
+      { id: 'calypso-list', label: 'List', command: 'hf calypso list', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
+      { id: 'calypso-dump', label: 'Dump', command: 'hf calypso dump', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
     ],
   },
   // 9 — DESFire
@@ -1145,7 +1157,7 @@ const ADVANCED_TABS: AdvancedTabPanel[] = [
       { id: 'desfire-sim', label: 'Quick: sim', command: 'hf mfdes sim', available: true, reason: null, inputIds: [], group: 'quick', preserveOutput: false },
       { id: 'desfire-test', label: 'Quick: test', command: 'hf mfdes test', available: true, reason: null, inputIds: [], group: 'quick', preserveOutput: false },
       // 29-subcommand dropdown + Run
-      { id: 'desfire-run', label: 'Run: hf mfdes <sub>', command: 'hf mfdes {sub} {flags}', available: true, reason: null, inputIds: ['desfireSub'], group: 'dropdown', preserveOutput: false },
+      { id: 'desfire-run', label: 'Run', command: 'hf mfdes {sub} {flags}', available: true, reason: null, inputIds: ['desfireSub'], group: 'dropdown', preserveOutput: false },
     ],
   },
   // 10 — ThinFilm
@@ -1329,21 +1341,36 @@ const panelCommands = computed(() => {
   return tab ? tab.commands : []
 })
 
+const parsedFields = computed(() => {
+  const tab = panelTab.value
+  const keys = tab?.parsedFieldKeys ?? []
+  // iCLASS reads from persistent iclassDecoded (survives output-pane clearing)
+  if (tab?.id === 'iclass' && iclassDecoded.value) {
+    const d = iclassDecoded.value
+    return keys
+      .map((k) => ({ key: k, value: (d as Record<string, string>)[k] ?? '' }))
+      .filter((pf) => pf.value !== '')
+  }
+  return keys
+    .filter((k) => extractParsedField(k))
+    .map((k) => ({ key: k, value: extractParsedField(k) }))
+})
+
 function enterPanel(tabId: AdvancedTabId) {
   activeTab.value = tabId
   advancedPanel.value = tabId
   advancedOutput.value = null
   bruteCommandOutput.value = null
+  // icsDecoded persists across panel switches — FC/ID from last ICS RD survives
   // Clear tab input state when entering a panel
   if (!tabInputState.value[tabId]) tabInputState.value[tabId] = {}
 }
 
-// ICS DECODER: parse RD-b decoder fields from advancedOutput
-const icsFields = computed(() => {
-  if (!advancedOutput.value) return null
-  const output = advancedOutput.value
+// ICS DECODER: parse RD-b decoder fields from persistent icsDecoded (survives output-pane clearing)
+function parseIcsFields(output: string | null): { bit: string; fc: string; id: string; hex: string; blk7: string; wiedata: string } | null {
+  if (!output) return null
   const get = (k: string): string => {
-    const r = new RegExp(k + '#:\\s*(.*)')
+    const r = new RegExp(k + '#:\\s*(.*)', 'i')
     const mm = output.match(r)
     return mm ? mm[1].trim() : ''
   }
@@ -1355,7 +1382,42 @@ const icsFields = computed(() => {
   const wiedata = get('wiedata') || get('Bits')
   const hasFields = bit || fc || id || hex || blk7 || wiedata
   return hasFields ? { bit, fc, id, hex, blk7, wiedata } : null
-})
+}
+
+function updateIcsDecoded(output: string | null) {
+  const parsed = parseIcsFields(output)
+  if (parsed) {
+    icsDecoded.value = parsed
+  }
+}
+
+const icsFields = computed(() => icsDecoded.value)
+
+// Persistent iCLASS decoded info — survives output-pane clearing
+const iclassDecoded = ref<{ csn: string; 'card type': string; credential: string } | null>(null)
+
+function parseIclassInfo(output: string | null): { csn: string; 'card type': string; credential: string } | null {
+  if (!output) return null
+  const csnMatch = output.match(/CSN(?:#?:|\.+|:)\s*([0-9A-Fa-f]{16}|[0-9A-Fa-f]{2}(?:\s+[0-9A-Fa-f]{2}){7})/i)
+  const cardTypeMatch = output.match(/Card type(?:\.+|:)\s*(.+)/i)
+  const credentialMatch = output.match(/Credential(?:\.+|:)\s*(.+)/i)
+  const rawCsn = csnMatch ? csnMatch[1] : ''
+  const normalizedCsn = rawCsn ? rawCsn.replace(/\s+/g, '').toUpperCase() : ''
+  const result: { csn: string; 'card type': string; credential: string } = {
+    csn: normalizedCsn,
+    'card type': cardTypeMatch ? cardTypeMatch[1].trim() : '',
+    credential: credentialMatch ? credentialMatch[1].trim() : '',
+  }
+  const hasFields = csnMatch || cardTypeMatch || credentialMatch
+  return hasFields ? result : null
+}
+
+function updateIclassDecoded(output: string | null) {
+  const parsed = parseIclassInfo(output)
+  if (parsed) {
+    iclassDecoded.value = parsed
+  }
+}
 
 // ICS DECODER BRUTE state (phos5gui IcsDecoderPanel.tsx:579-701 ground truth)
 // Host-side candidate analysis only — decoder-provided bitstream, no Wiegand slice re-derivation.
@@ -1492,6 +1554,11 @@ const icsWriteInProgress = ref(false)
 const icsWriteVerified = ref(false)
 const icsWriteT5577InProgress = ref(false)
 const icsWriteT5577Verified = ref(false)
+const icsSignalHealthExpanded = ref(false)
+const bruteSolverExpanded = ref(false)
+const icsNikolaExpanded = ref(false)
+// Persistent ICS decoded fields — survives output-pane clearing from STATUS/CLEAR/other commands.
+const icsDecoded = ref<{ bit: string; fc: string; id: string; hex: string; blk7: string; wiedata: string } | null>(null)
 
 function copyIcsHex() {
   const hex = icsFields.value?.hex
@@ -1619,7 +1686,7 @@ async function handleIcsWriteSolved() {
 // ---------------------------------------------------------------------------
 function extractParsedField(key: string): string {
   if (!advancedOutput.value) return ''
-  const r = new RegExp(key + '#:\\s*(.*)')
+  const r = new RegExp(key + '#:\\s*(.*)', 'i')
   const m = advancedOutput.value.match(r)
   return m ? m[1].trim() : ''
 }
@@ -2134,6 +2201,43 @@ function handleDesfireRun() {
           </div>
         </div>
 
+        <!-- Action row ABOVE raw output -->
+        <div class="action-row">
+          <span class="action-row__label">{{ settings.t('common.actions') }}</span>
+
+          <div class="action-buttons">
+            <button
+              v-for="action in actionRow1"
+              :key="action"
+              class="btn btn--sm btn--outline"
+              :class="{
+                'btn--disabled': actionAvailability[action] && !actionAvailability[action].available,
+              }"
+              :disabled="isActionButtonDisabled(action)"
+              :title="actionAvailability[action]?.reason || ''"
+              @click="handleActionButton(action)"
+            >
+              {{ action === 'emulate' && gui.emulating ? settings.t('common.stop') : actionLabel(action) }}
+            </button>
+          </div>
+
+          <div class="action-buttons">
+            <button
+              v-for="action in actionRow2"
+              :key="action"
+              class="btn btn--sm btn--outline"
+              :class="{
+                'btn--disabled': actionAvailability[action] && !actionAvailability[action].available,
+              }"
+              :disabled="isActionButtonDisabled(action)"
+              :title="actionAvailability[action]?.reason || ''"
+              @click="handleActionButton(action)"
+            >
+              {{ action === 'emulate' && gui.emulating ? settings.t('common.stop') : actionLabel(action) }}
+            </button>
+          </div>
+        </div>
+
         <!-- Action feedback area ABOVE raw output -->
         <div v-if="gui.actionFeedback.status !== 'idle' && gui.screen === 'scan'" class="action-feedback">
           <div class="action-feedback__header">
@@ -2155,43 +2259,6 @@ function handleDesfireRun() {
           <div v-if="gui.actionFeedback.output" class="action-feedback__output mono">{{ gui.actionFeedback.output }}</div>
           <div v-if="gui.actionFeedback.error" class="action-feedback__error mono">{{ gui.actionFeedback.error }}</div>
         </div>
-
-        <!-- Action row ABOVE raw output -->
-<div class="action-row">
-  <span class="action-row__label">{{ settings.t('common.actions') }}</span>
-
-  <div class="action-buttons">
-    <button
-      v-for="action in actionRow1"
-      :key="action"
-      class="btn btn--sm btn--outline"
-      :class="{
-        'btn--disabled': actionAvailability[action] && !actionAvailability[action].available,
-      }"
-      :disabled="isActionButtonDisabled(action)"
-      :title="actionAvailability[action]?.reason || ''"
-      @click="handleActionButton(action)"
-    >
-      {{ action === 'emulate' && gui.emulating ? settings.t('common.stop') : actionLabel(action) }}
-    </button>
-  </div>
-
-  <div class="action-buttons">
-    <button
-      v-for="action in actionRow2"
-      :key="action"
-      class="btn btn--sm btn--outline"
-      :class="{
-        'btn--disabled': actionAvailability[action] && !actionAvailability[action].available,
-      }"
-      :disabled="isActionButtonDisabled(action)"
-      :title="actionAvailability[action]?.reason || ''"
-      @click="handleActionButton(action)"
-    >
-      {{ action === 'emulate' && gui.emulating ? settings.t('common.stop') : actionLabel(action) }}
-    </button>
-  </div>
-</div>
 
         <!-- Loaded card indicator (full-width own line) -->
         <div v-if="gui.loadedCard" class="loaded-badge">
@@ -2243,7 +2310,6 @@ function handleDesfireRun() {
         <div class="scan-panel__head">
           <div>
             <h2 class="scan-panel__title">{{ advancedPanel ? panelTab?.label : settings.t('gui.screen.advanced') }}</h2>
-            <p v-if="!advancedPanel" class="scan-panel__hint">Advanced panels are partial until ported — not Phos5GUI parity.</p>
           </div>
           <div class="scan-panel__actions">
             <button class="btn btn--ghost btn--sm" @click="advancedPanel ? (advancedPanel = null) : setScreen('menu')">
@@ -2266,21 +2332,6 @@ function handleDesfireRun() {
               {{ tab.label }}
             </button>
           </div>
-        </div>
-
-        <!-- Conditional PM5 Advanced panels — DISABLED individually, missing NG/Tauri invokes -->
-        <div v-if="!advancedPanel" class="conditional-pm5-panels">
-          <div class="conditional-pm5__label">Conditional PM5 Advanced Panels</div>
-          <div class="conditional-pm5__grid">
-            <button class="advanced-btn advanced-btn--disabled" :disabled="true" title="Missing Tauri invoke: get_bwm_battery_status (NG opcode 0x0184) + POLL">BWM (disabled)</button>
-            <button class="advanced-btn advanced-btn--disabled" :disabled="true" title="Missing Tauri invoke: get_cep_status (NG opcode 0x0185) + POLL">CEP (disabled)</button>
-            <button class="advanced-btn advanced-btn--disabled" :disabled="true" title="Missing Tauri invoke: get_fpga_status + POLL">FPGA (disabled)</button>
-            <button class="advanced-btn advanced-btn--disabled" :disabled="true" title="Missing Tauri invoke: get_rgb_status / set_rgb_config (NG opcode 0x0178) + POLL">RGB LED (disabled)</button>
-            <button class="advanced-btn advanced-btn--disabled" :disabled="true" title="Missing Tauri invoke: get_power_status / set_power_rail (3v3/5v0) + POLL">POWER (disabled)</button>
-            <button class="advanced-btn advanced-btn--disabled" :disabled="true" title="Missing Tauri invoke: get_factory_info (NG opcode 0x0172)">FACTORY (disabled)</button>
-            <button class="advanced-btn advanced-btn--disabled" :disabled="true" title="Missing Tauri invoke: get_antenna_status + POLL">ANTENNA (disabled)</button>
-          </div>
-          <div class="conditional-pm5__hint">No CLI substitute exists for conditional PM5 panels. Enabling without the NG/Tauri invoke would be a false port.</div>
         </div>
 
         <!-- State B: Selected panel (controls at top, one raw output pane below) -->
@@ -2320,7 +2371,6 @@ function handleDesfireRun() {
             <div v-if="panelTab.commands.length > 0" class="advanced-command-grid">
               <!-- Primary group -->
               <div v-if="panelTab.commands.some(c => c.group === 'primary')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">Primary</span>
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'primary')"
                   :key="cmd.id"
@@ -2331,13 +2381,11 @@ function handleDesfireRun() {
                   @click="cmd.available ? runAdvancedWithInputs(panelTab.id, cmd.command, cmd.inputIds, cmd.preserveOutput) : null"
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command }}</span>
                 </button>
               </div>
 
               <!-- Fallback group (iCLASS scan/read rotation) -->
               <div v-if="panelTab.commands.some(c => c.group === 'fallback')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">Scan / Read fallback</span>
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'fallback')"
                   :key="cmd.id"
@@ -2348,13 +2396,11 @@ function handleDesfireRun() {
                   @click="cmd.available ? runAdvancedWithInputs(panelTab.id, cmd.command, cmd.inputIds, cmd.preserveOutput) : null"
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command }}</span>
                 </button>
               </div>
 
               <!-- Preset group (T55xx) — LOCAL_WIRED: sets config input locally, no command sent -->
               <div v-if="panelTab.commands.some(c => c.group === 'preset')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">Presets</span>
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'preset')"
                   :key="cmd.id"
@@ -2365,13 +2411,11 @@ function handleDesfireRun() {
                   @click="cmd.available ? (cmd.command ? runAdvancedWithInputs(panelTab.id, cmd.command, cmd.inputIds, cmd.preserveOutput) : setTabInput(panelTab.id, 't55xxConfig', cmd.label.match(/\(([0-9A-Fa-f]+)\)/)?.[1] || '')) : null"
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command || '(local config set)' }}</span>
                 </button>
               </div>
 
               <!-- File-input group (disabled without proven Studio file API) -->
               <div v-if="panelTab.commands.some(c => c.group === 'file')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">File input</span>
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'file')"
                   :key="cmd.id"
@@ -2382,13 +2426,11 @@ function handleDesfireRun() {
                   @click="cmd.available ? runAdvancedWithInputs(panelTab.id, cmd.command, cmd.inputIds, cmd.preserveOutput) : null"
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command }}</span>
                 </button>
               </div>
 
               <!-- Config group (T55xx Set config) -->
               <div v-if="panelTab.commands.some(c => c.group === 'config')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">Config</span>
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'config')"
                   :key="cmd.id"
@@ -2399,13 +2441,11 @@ function handleDesfireRun() {
                   @click="cmd.available ? runAdvancedWithInputs(panelTab.id, cmd.command, cmd.inputIds, cmd.preserveOutput) : null"
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command }}</span>
                 </button>
               </div>
 
               <!-- Quick group (DESFire quick discovery/actions) -->
               <div v-if="panelTab.commands.some(c => c.group === 'quick')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">Quick</span>
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'quick')"
                   :key="cmd.id"
@@ -2416,13 +2456,11 @@ function handleDesfireRun() {
                   @click="cmd.available ? runAdvancedWithInputs(panelTab.id, cmd.command, cmd.inputIds, cmd.preserveOutput) : null"
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command }}</span>
                 </button>
               </div>
 
               <!-- Dropdown group (DESFire 29 subcommands) -->
               <div v-if="panelTab.commands.some(c => c.group === 'dropdown')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">29-subcommand dropdown</span>
                 <select
                   class="advanced-input-field__input"
                   :value="tabInput(panelTab.id, 'desfireSub')"
@@ -2468,13 +2506,11 @@ function handleDesfireRun() {
                   @click="cmd.available ? (panelTab.id === 'desfire' ? handleDesfireRun() : runAdvancedWithInputs(panelTab.id, cmd.command, cmd.inputIds, cmd.preserveOutput)) : null"
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command }}</span>
                 </button>
               </div>
 
               <!-- Editor group (Lua Scripts) -->
               <div v-if="panelTab.commands.some(c => c.group === 'editor')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">Editor</span>
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'editor')"
                   :key="cmd.id"
@@ -2495,13 +2531,11 @@ function handleDesfireRun() {
                   "
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command || '(local clear)' }}</span>
                 </button>
               </div>
 
               <!-- Flash group (Firmware) -->
               <div v-if="panelTab.commands.some(c => c.group === 'flash')" class="advanced-btn-group">
-                <span class="advanced-btn-group__label">Flash</span>
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'flash')"
                   :key="cmd.id"
@@ -2512,7 +2546,6 @@ function handleDesfireRun() {
                   @click="cmd.available ? handleFirmwareFlash() : null"
                 >
                   <span class="advanced-btn__label">{{ cmd.label }}</span>
-                  <span class="advanced-btn__command mono">{{ cmd.command || '(blocked)' }}</span>
                 </button>
               </div>
             </div>
@@ -2521,41 +2554,19 @@ function handleDesfireRun() {
             </div>
           </div>
 
-          <!-- Parsed fields (tabs that define them) -->
-          <div v-if="panelTab?.parsedFieldKeys?.length && advancedOutput" class="advanced-parsed-fields">
+          <!-- Parsed fields (tabs that define them, hidden for ICS which has its own clean card) -->
+          <div v-if="panelTab?.parsedFieldKeys?.length && advancedPanel !== 'ics' && advancedOutput" class="advanced-parsed-fields">
             <div class="advanced-parsed-fields__label">Parsed fields</div>
             <div class="advanced-parsed-fields__grid">
-              <div v-for="key of panelTab.parsedFieldKeys" :key="key" class="advanced-parsed-field">
-                <span class="advanced-parsed-field__key">{{ key }}:</span>
-                <span class="advanced-parsed-field__value mono">{{ extractParsedField(key) }}</span>
+              <div v-for="pf of parsedFields" :key="pf.key" class="advanced-parsed-field">
+                <span class="advanced-parsed-field__key">{{ pf.key === 'csn' ? 'CSN' : pf.key.charAt(0).toUpperCase() + pf.key.slice(1) }}:</span>
+                <span class="advanced-parsed-field__value mono">{{ pf.value }}</span>
               </div>
             </div>
           </div>
 
-          <!-- ICS DECODER: Nikola toggle + decoded fields + write flows -->
+          <!-- ICS DECODER: decoded fields + write flows (DIY default — Nikola control at bottom) -->
           <div v-if="advancedPanel === 'ics'" class="ics-special-panel">
-            <!-- Nikola ON/OFF toggle -->
-            <div class="ics-nikola">
-              <div class="ics-nikola__label">Nikola mode</div>
-              <button
-                class="btn"
-                :class="{ 'btn--primary': tabInput('ics', 'nikolaMode') === 'on' }"
-                @click="setTabInput('ics', 'nikolaMode', tabInput('ics', 'nikolaMode') === 'on' ? 'off' : 'on')"
-              >
-                {{ tabInput('ics', 'nikolaMode') === 'on' ? 'Nikola ON — ARM/READ shown' : 'Nikola OFF — DIY passthrough' }}
-              </button>
-              <div class="ics-nikola__hint">
-                {{ tabInput('ics', 'nikolaMode') === 'on' ? 'ARM and READ both send pm5 icsd rd -b; host-side decode only. Over-34-bit incomplete/rejected. DIY records pass through untouched.' : 'DIY behavior: raw bitstream passes through without Nikola decoding.' }}
-              </div>
-            </div>
-
-            <!-- ICS Nikola ARM / READ buttons (both send pm5 icsd rd -b when Nikola ON) -->
-            <div v-if="tabInput('ics', 'nikolaMode') === 'on'" class="ics-nikola-commands">
-              <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd rd -b', [], false)">ARM (pm5 icsd rd -b)</button>
-              <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd rd -b', [], false)">READ (pm5 icsd rd -b)</button>
-              <span class="ics-nikola__hint">ARM and READ both send pm5 icsd rd -b. Host-side decode only. Available when Nikola is ON.</span>
-            </div>
-
             <!-- ICS decoded RD-b fields -->
             <div v-if="icsFields" class="ics-fields">
               <div class="ics-fields__label">RD-b decoded fields</div>
@@ -2587,34 +2598,16 @@ function handleDesfireRun() {
               </div>
             </div>
 
-            <!-- ICS Copy Hex / Copy Binary (local) -->
-            <div v-if="icsFields?.wiedata" class="ics-copy">
-              <button class="btn btn--sm" @click="copyIcsHex">Copy Hex</button>
-              <button class="btn btn--sm" @click="copyIcsBinary">Copy Binary</button>
-              <button class="btn btn--sm" @click="copyIcsFormatDef">Copy Format Def</button>
-              <span class="ics-copy__hint">Local clipboard copy only — no file API.</span>
-            </div>
-
-            <!-- ICS file save/load/export -->
-            <div class="ics-file-ops">
-              <button class="btn btn--sm" @click="handleIcsSaveCapture">Save Capture</button>
-              <button class="btn btn--sm" @click="handleIcsLoadFile">Load File</button>
-              <button class="btn btn--sm" @click="handleIcsExportHex">Export Hex File</button>
-              <button class="btn btn--sm" @click="handleIcsExportBinary">Export Binary File</button>
-            </div>
-
-            <!-- ICS Signal Health & Diagnostics -->
-            <div class="ics-signal-health">
-              <div class="ics-signal-health__label">Signal Health & Diagnostics</div>
-              <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd raw STATUS', [], false)">Fetch Telemetry (STATUS)</button>
-              <button class="btn btn--sm" @click="handleIcsExportDiag">Export Diag Log</button>
-              <div class="ics-signal-health__hint">Save/Load round-trip via readFile/importFiles. Export writes ICS capture/diag to file path input.</div>
+            <!-- ICS single output pane (directly under decoded result) -->
+            <div v-if="advancedOutput !== null" class="advanced-output">
+              <div class="advanced-output__head">Output</div>
+              <div class="advanced-output__body mono">{{ advancedOutput }}</div>
             </div>
 
             <!-- ICS Provision Target Card -->
             <div class="ics-provision">
               <div class="ics-provision__label">Provision Target Card</div>
-              <div class="ics-provision__hint">Gated on valid Blk7 evidence. Detect Target Tag: hf iclass info → lf search → stop on first found, or lf t55 detect if LF not found.</div>
+              <div class="ics-provision__hint">Gated on valid Blk7 evidence. Detect Target Tag starts with card read, then searches for the target.</div>
               <button class="btn btn--sm" :disabled="!icsFields?.blk7" @click="handleIcsDetectTargetTag">Detect Target Tag</button>
               <div v-if="!icsFields?.blk7" class="ics-provision__hint ics-provision__hint--blocked">No Blk7 evidence — provisioning blocked.</div>
             </div>
@@ -2693,7 +2686,7 @@ function handleDesfireRun() {
               >
                 {{ icsWriteVerified ? 'Verified' : 'Verify after write' }}
               </button>
-              <div class="ics-write__hint">Write runs hf iclass wrbl --blk 7 -d &lt;blk7&gt; -k &lt;selectedKey&gt;. Verify runs hf iclass rdbl --blk 7 -k &lt;selectedKey&gt; ONLY after write success. No second write on failure. No automatic key fallback.</div>
+              <div class="ics-write__hint">Write uses the selected key only (no automatic fallback). Verify runs only after write success. No second write on failure.</div>
             </div>
 
             <!-- ICS Write to T5577 26-bit / 37-bit -->
@@ -2730,13 +2723,49 @@ function handleDesfireRun() {
               >
                 {{ icsWriteT5577Verified ? 'Verified' : 'Verify after T5577 write' }}
               </button>
-              <div class="ics-write__hint">26-bit: lf hid clone -w H10301 --fc &lt;fc&gt; --cn &lt;cn&gt;. 37-bit: lf hid clone -w H10302 --cn &lt;cn&gt;. Verify lf hid reader ONLY after write success. No second write.</div>
+              <div class="ics-write__hint">Write uses decoded FC/CN from RD-b fields. Verify reader only after write success. No second write.</div>
+            </div>
+
+            <!-- ICS Copy Hex / Copy Binary (local) -->
+            <div v-if="icsFields?.wiedata" class="ics-copy">
+              <button class="btn btn--sm" @click="copyIcsHex">Copy Hex</button>
+              <button class="btn btn--sm" @click="copyIcsBinary">Copy Binary</button>
+              <button class="btn btn--sm" @click="copyIcsFormatDef">Copy Format Def</button>
+              <span class="ics-copy__hint">Local clipboard copy only.</span>
+            </div>
+
+            <!-- ICS file save/load/export -->
+            <div class="ics-file-ops">
+              <button class="btn btn--sm" @click="handleIcsSaveCapture">Save Capture</button>
+              <button class="btn btn--sm" @click="handleIcsLoadFile">Load File</button>
+              <button class="btn btn--sm" @click="handleIcsExportHex">Export Hex File</button>
+              <button class="btn btn--sm" @click="handleIcsExportBinary">Export Binary File</button>
+            </div>
+
+            <!-- ICS Signal Health & Diagnostics -->
+            <div class="ics-signal-health">
+              <div class="ics-signal-health__label">
+                Signal Health & Diagnostics
+                <button class="btn btn--ghost btn--xs" @click="icsSignalHealthExpanded = !icsSignalHealthExpanded" style="float:right;">
+                  {{ icsSignalHealthExpanded ? 'Hide' : 'Show' }}
+                </button>
+              </div>
+              <div v-if="icsSignalHealthExpanded">
+                <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd raw STATUS', [], false)">Fetch Telemetry (STATUS)</button>
+                <button class="btn btn--sm" @click="handleIcsExportDiag">Export Diag Log</button>
+                <div class="ics-signal-health__hint">Export writes ICS capture/diag to the file path input.</div>
+              </div>
             </div>
 
             <!-- ICS BRUTE panel (preserves RD output/fields) -->
             <div v-if="advancedPanel === 'ics'" class="brute-panel">
-              <div class="brute-panel__label">BRUTE format analysis</div>
-              <div class="brute-inputs">
+              <div class="brute-panel__label">
+                BRUTE format analysis
+                <button class="btn btn--ghost btn--xs" @click="bruteSolverExpanded = !bruteSolverExpanded" style="float:right;">
+                  {{ bruteSolverExpanded ? 'Hide' : 'Show' }}
+                </button>
+              </div>
+              <div v-if="bruteSolverExpanded" class="brute-inputs">
                 <div class="brute-field">
                   <label class="brute-field__label">Printed Card ID</label>
                   <input
@@ -2762,10 +2791,6 @@ function handleDesfireRun() {
                 </button>
               </div>
               <div v-if="bruteStatus" class="brute-status">{{ bruteStatus }}</div>
-              <div v-if="bruteCommandOutput" class="brute-command-output">
-                <div class="brute-command-output__head">pm5 icsd brute output</div>
-                <div class="brute-command-output__body mono">{{ bruteCommandOutput }}</div>
-              </div>
               <div v-if="bruteCandidates.length > 0" class="brute-candidates">
                 <select
                   class="brute-select"
@@ -2781,7 +2806,75 @@ function handleDesfireRun() {
                 <span class="brute-format__value mono">{{ bruteFormatDef }}</span>
               </div>
               <div v-if="advancedPanel === 'ics' && !bruteRunning && bruteStatus?.startsWith('[!]') && !bruteCandidates.length" class="brute-disabled">
-                <span class="brute-disabled__text">Host-side candidate analysis only. pm5 icsd brute hardware command available via BRUTE button above. File save/load/export disabled — Studio lacks save_ics_capture / load_ics_capture / export_raw_file Tauri commands.</span>
+                <span class="brute-disabled__text">Host-side candidate analysis only. Hardware BRUTE command available via BRUTE button above.</span>
+              </div>
+            </div>
+
+            <!-- Nikola Decoder (collapsed at bottom — DIY is default, no top dropdown) -->
+            <div class="ics-nikola-decoder">
+              <div class="ics-nikola-decoder__label">
+                Nikola Decoder
+                <button class="btn btn--ghost btn--xs" @click="icsNikolaExpanded = !icsNikolaExpanded" style="float:right;">
+                  {{ icsNikolaExpanded ? 'Hide' : 'Show' }}
+                </button>
+              </div>
+              <div v-if="icsNikolaExpanded">
+                <button
+                  class="btn"
+                  :class="{ 'btn--primary': tabInput('ics', 'nikolaMode') === 'on' }"
+                  @click="setTabInput('ics', 'nikolaMode', tabInput('ics', 'nikolaMode') === 'on' ? 'off' : 'on')"
+                >
+                  {{ tabInput('ics', 'nikolaMode') === 'on' ? 'Nikola ON — ARM/READ shown' : 'Nikola OFF — DIY passthrough' }}
+                </button>
+                <div class="ics-nikola__hint">
+                  {{ tabInput('ics', 'nikolaMode') === 'on' ? 'ARM and READ use host-side decode only.' : 'DIY behavior: raw bitstream passes through without Nikola decoding.' }}
+                </div>
+                <div v-if="tabInput('ics', 'nikolaMode') === 'on'" class="ics-nikola-commands">
+                  <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd rd -b', [], false)">ARM</button>
+                  <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd rd -b', [], false)">READ</button>
+                  <span class="ics-nikola__hint">ARM and READ use host-side decode only. Available when Nikola is ON.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- iCLASS special panel: parsed CSN/Card type/Credential + Last decoded credential from ICS -->
+          <div v-if="advancedPanel === 'iclass'" class="iclass-special-panel">
+            <!-- iCLASS parsed fields: CSN / Card type / Credential -->
+            <div v-if="parsedFields.length > 0" class="advanced-parsed-fields">
+              <div class="advanced-parsed-fields__label">iCLASS credential</div>
+              <div class="advanced-parsed-fields__grid">
+                <div v-for="pf of parsedFields" :key="pf.key" class="advanced-parsed-field">
+                  <span class="advanced-parsed-field__key">{{ pf.key === 'csn' ? 'CSN' : pf.key.charAt(0).toUpperCase() + pf.key.slice(1) }}:</span>
+                  <span class="advanced-parsed-field__value mono">{{ pf.value }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Last decoded credential from ICS RD (persists across panel switches) -->
+            <div v-if="icsFields" class="ics-fields">
+              <div class="ics-fields__label">Last decoded credential</div>
+              <div class="ics-fields__grid">
+                <div v-if="icsFields.bit" class="ics-field">
+                  <span class="ics-field__key">BIT:</span>
+                  <span class="ics-field__value mono">{{ icsFields.bit }}</span>
+                </div>
+                <div v-if="icsFields.fc" class="ics-field">
+                  <span class="ics-field__key">FC:</span>
+                  <span class="ics-field__value mono">{{ icsFields.fc }}</span>
+                </div>
+                <div v-if="icsFields.id" class="ics-field">
+                  <span class="ics-field__key">ID:</span>
+                  <span class="ics-field__value mono">{{ icsFields.id }}</span>
+                </div>
+                <div v-if="icsFields.hex" class="ics-field">
+                  <span class="ics-field__key">HEX:</span>
+                  <span class="ics-field__value mono">{{ icsFields.hex }}</span>
+                </div>
+                <div v-if="icsFields.blk7" class="ics-field">
+                  <span class="ics-field__key">BLK7:</span>
+                  <span class="ics-field__value mono">{{ icsFields.blk7 }}</span>
+                </div>
               </div>
             </div>
           </div>
@@ -2859,7 +2952,7 @@ function handleDesfireRun() {
                 <input class="desfire-flag__input" :value="tabInput('desfire', 'desfireFile')" @input="setTabInput('desfire', 'desfireFile', ($event.target as HTMLInputElement).value)" placeholder="file path" />
               </div>
             </div>
-            <div class="desfire-flags__hint">Optional flags are appended to hf mfdes &lt;sub&gt; only when filled/checked and valid for the subcommand. Leave blank to omit. Default Key: 00000000000000000000000000000000 (local only, not sent unless -k is filled).</div>
+             <div class="desfire-flags__hint">Optional flags are appended to the selected subcommand only when filled/checked and valid. Leave blank to omit. Default Key: 00000000000000000000000000000000 (local only, not sent unless -k is filled).</div>
           </div>
 
           <!-- Antenna & Tuning: 12s sweep -->
@@ -2882,11 +2975,11 @@ function handleDesfireRun() {
               </button>
             </div>
             <div v-if="antennaSweepStatus" class="antenna-sweep__status">{{ antennaSweepStatus }}</div>
-            <div class="antenna-sweep__hint">Sweep holds ONE exclusive owner token for the whole sweep. Each hw tune run serialized under that owner. Sweep loop checks cancellation flag before each 12s tick. Stop sets cancellation and prevents next tick. Busy clears only after current tune settles, cancellation observed, and sweep owner releases once.</div>
+             <div class="antenna-sweep__hint">Sweep holds ONE exclusive owner token for the whole sweep. Each tune run serialized under that owner. Sweep loop checks cancellation flag before each tick. Stop sets cancellation and prevents next tick. Busy clears only after current tune settles, cancellation observed, and sweep owner releases once.</div>
           </div>
 
-          <!-- Single raw output pane, directly under controls, bounded and scrollable -->
-          <div v-if="advancedOutput !== null" class="advanced-output">
+          <!-- Single raw output pane (non-ICS panels; ICS has its own output pane under decoded result) -->
+          <div v-if="advancedPanel !== 'ics' && advancedOutput !== null" class="advanced-output">
             <div class="advanced-output__head">Output</div>
             <div class="advanced-output__body mono">{{ advancedOutput }}</div>
           </div>
@@ -3539,6 +3632,12 @@ function handleDesfireRun() {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 8px;
+}
+
+.advanced-btn-group {
+  display: inline-grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
 }
 
 .advanced-empty {
