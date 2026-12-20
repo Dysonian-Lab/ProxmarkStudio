@@ -13,7 +13,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PM3_CLIENT_COMMIT");
     let commit = std::env::var("PM3_CLIENT_COMMIT")
-        .unwrap_or_else(|_| "e28401f24736427abc4f6e32f008136ef4fb236f".to_string());
+        .unwrap_or_else(|_| "42114d394de540b31eff8f45b4f1ea396980f332".to_string());
     println!("cargo:rustc-env=PM3_CLIENT_COMMIT={commit}");
     tauri_build::build()
 }

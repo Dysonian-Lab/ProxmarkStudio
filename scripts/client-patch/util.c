@@ -54,11 +54,21 @@ int g_numCPUs = 0;
 
 #define MAX_BIN_BREAK_LENGTH   (3072 + 384 + 1)
 
+static bool (*s_kbd_hook)(void) = NULL;
+
+void kbd_set_hook(bool (*hook)(void)) {
+    s_kbd_hook = hook;
+}
+
 #ifndef _WIN32
 #include <unistd.h>
 #include <fcntl.h>
 
 int kbd_enter_pressed(void) {
+    if ((s_kbd_hook != NULL) && s_kbd_hook()) {
+        return 1;
+    }
+
     int flags;
     if ((flags = fcntl(STDIN_FILENO, F_GETFL, 0)) < 0) {
         PrintAndLogEx(ERR, "fcntl failed in kbd_enter_pressed");
@@ -91,44 +101,15 @@ int kbd_enter_pressed(void) {
 #include <conio.h>
 #include <fcntl.h>
 #include <io.h>
-
 int kbd_enter_pressed(void) {
+    if ((s_kbd_hook != NULL) && s_kbd_hook()) return 1;
     int ret = 0;
-
-    // Interactive console builds keep the original behaviour.
-    if (_isatty(_fileno(stdin))) {
-        while (_kbhit()) {
-            ret |= _getch() == '\r';
-        }
-        return ret;
-    }
-
-    // GUI builds receive input through the bridge's stdin pipe instead of a
-    // console. Peek first so the command loop never blocks on an empty pipe.
-    int fd = _fileno(stdin);
-    HANDLE handle = (HANDLE)_get_osfhandle(fd);
-    if (handle == INVALID_HANDLE_VALUE) {
-        return 0;
-    }
-
+    if (_isatty(_fileno(stdin))) { while (_kbhit()) ret |= _getch() == '\r'; return ret; }
+    HANDLE handle = (HANDLE)_get_osfhandle(_fileno(stdin));
+    if (handle == INVALID_HANDLE_VALUE) return 0;
     DWORD available = 0;
-    if (!PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL)) {
-        return 0;
-    }
-
-    while (available > 0) {
-        char buffer[128];
-        DWORD read_len = 0;
-        if (!ReadFile(handle, buffer, sizeof(buffer), &read_len, NULL) || read_len == 0) {
-            break;
-        }
-        for (DWORD i = 0; i < read_len; i++) {
-            if (buffer[i] == '\n') {
-                ret = 1;
-            }
-        }
-        available = available > read_len ? available - read_len : 0;
-    }
+    if (!PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL)) return 0;
+    while (available > 0) { char buffer[128]; DWORD read_len = 0; if (!ReadFile(handle, buffer, sizeof(buffer), &read_len, NULL) || read_len == 0) break; for (DWORD i = 0; i < read_len; i++) if (buffer[i] == '\n') ret = 1; available = available > read_len ? available - read_len : 0; }
     return ret;
 }
 #endif
@@ -520,7 +501,7 @@ char *sprint_bytebits_bin_break(const uint8_t *data, const size_t len, const uin
     char *tmp = buf;
 
     // loop through the out_index to make sure we don't go too far
-    for (int i = 0; i < rowlen; i++) {
+    for (size_t i = 0; (i < rowlen) && ((size_t)(tmp - buf) + 2 < sizeof(buf)); i++) {
 
         char c = data[i];
         // manchester wrong bit marker
@@ -2143,15 +2124,25 @@ int str_copy_without_whitespace(const char *src, char *dst, size_t dst_size, siz
 }
 
 void set_rgb(uint8_t r, uint8_t g, uint8_t b) {
-    struct {
-        uint8_t r;
-        uint8_t g;
-        uint8_t b;
-    } PACKED payload = { r, g, b };
+    pm5_rgb_t payload = { r, g, b };
     clearCommandBuffer();
     SendCommandNG(CMD_PM5_RGB_SET, (uint8_t *)&payload, sizeof(payload));
     PacketResponseNG resp;
     WaitForResponseTimeout(CMD_PM5_RGB_SET, &resp, 200);
 }
 
-void tune_rgb_update(uint32_t volt, uint32_t v_max) { uint32_t t = (v_max > 0) ? (volt * 510 / v_max) : 0; if (t > 510) t = 510; if (t < 255) { set_rgb(0, (uint8_t)t, (uint8_t)(255 - t)); } else { t -= 255; set_rgb((uint8_t)t, (uint8_t)(255 - t), 0); } }
+// Mirror an antenna tuning level on the PM5 antenna RGB LED. `volt` is scaled
+// relative to the running peak (`v_max`), so the colour tracks the on-screen bar:
+// blue = low, green = mid, red = high.
+void tune_rgb_update(uint32_t volt, uint32_t v_max) {
+    uint32_t t = (v_max > 0) ? (volt * 510 / v_max) : 0;
+    if (t > 510) {
+        t = 510;
+    }
+    if (t < 255) {          // blue -> green
+        set_rgb(0, (uint8_t)t, (uint8_t)(255 - t));
+    } else {                // green -> red
+        t -= 255;
+        set_rgb((uint8_t)t, (uint8_t)(255 - t), 0);
+    }
+}
