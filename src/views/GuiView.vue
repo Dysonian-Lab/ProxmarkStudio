@@ -1048,7 +1048,7 @@ const ADVANCED_TABS: AdvancedTabPanel[] = [
     ],
     commands: [
       { id: 'ics-who', label: 'Who', command: 'pm5 icsd who', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
-      { id: 'ics-rd-b', label: 'RD -b', command: 'pm5 icsd rd -b', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
+      { id: 'ics-rd-b', label: 'Read', command: 'pm5 icsd rd -b', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
       { id: 'ics-status', label: 'STATUS', command: 'pm5 icsd raw STATUS', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
       { id: 'ics-clear', label: 'CLEAR', command: 'pm5 icsd clear', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
       { id: 'ics-bits', label: 'BITS', command: 'pm5 icsd bits', available: true, reason: null, inputIds: [], group: 'primary', preserveOutput: false },
@@ -1393,6 +1393,11 @@ function updateIcsDecoded(output: string | null) {
 
 const icsFields = computed(() => icsDecoded.value)
 
+const icsPrimaryCommands = computed(() => {
+  const tab = ADVANCED_TABS.find((t) => t.id === 'ics')
+  return tab?.commands.filter((c) => c.group === 'primary') ?? []
+})
+
 // Persistent iCLASS decoded info — survives output-pane clearing
 const iclassDecoded = ref<{ csn: string; 'card type': string; credential: string } | null>(null)
 
@@ -1551,9 +1556,8 @@ async function handleIcsBruteHardware() {
 const icsWriteKey = ref<'AEA684A6DAB23278' | '2020666666668888' | 'custom'>('AEA684A6DAB23278')
 const icsCustomKey = ref('')
 const icsWriteInProgress = ref(false)
-const icsWriteVerified = ref(false)
 const icsWriteT5577InProgress = ref(false)
-const icsWriteT5577Verified = ref(false)
+const icsWriteStatus = ref('')
 const icsSignalHealthExpanded = ref(false)
 const bruteSolverExpanded = ref(false)
 const icsNikolaExpanded = ref(false)
@@ -1574,13 +1578,6 @@ function copyIcsBinary() {
   }
 }
 
-function copyIcsFormatDef() {
-  const def = bruteFormatDef.value
-  if (def) {
-    void navigator.clipboard?.writeText(def)
-  }
-}
-
 function selectedWriteKey(): string | null {
   if (icsWriteKey.value === 'custom') {
     return icsCustomKey.value.trim() || null
@@ -1588,66 +1585,125 @@ function selectedWriteKey(): string | null {
   return icsWriteKey.value
 }
 
+interface HidReadback {
+  formatLine: string | null
+  readFc: string
+  readCn: string
+  reason: string | null
+}
+
+function parseHidReadback(output: string, bitness: '26' | '37'): HidReadback {
+  const formatTag = bitness === '26' ? '[H10301' : '[H10302'
+  const formatLine = output.split(/\r?\n/).find((line) => line.includes(formatTag)) ?? null
+  if (!formatLine) {
+    return { formatLine: null, readFc: '', readCn: '', reason: `reader output has no ${formatTag} format line` }
+  }
+  let readFc = ''
+  let readCn = ''
+  if (bitness === '26') {
+    const match = formatLine.match(/FC:\s*(\d+)\s+CN:\s*(\d+)/)
+    if (match) {
+      readFc = match[1]
+      readCn = match[2]
+    }
+  } else {
+    const match = formatLine.match(/CN:\s*(\d+)/)
+    if (match) readCn = match[1]
+  }
+  if (!readCn || (bitness === '26' && !readFc)) {
+    return { formatLine, readFc, readCn, reason: 'reader format line is missing FC/CN' }
+  }
+  return { formatLine, readFc, readCn, reason: null }
+}
+
+function parseIclassRdblBlk7(output: string): string | null {
+  const match = output.match(/block\s+\d+\s*\/0x[0-9A-Fa-f]+\s*:\s*([0-9A-Fa-f][0-9A-Fa-f\s]*)/i)
+  if (!match) return null
+  const normalized = match[1].replace(/\s+/g, '').toUpperCase()
+  return /^[0-9A-F]+$/.test(normalized) && normalized.length > 0 ? normalized : null
+}
+
 // Write to iCLASS Legacy: hf iclass wrbl --blk 7 -d <blk7> -k <selectedKey>
+// Verification is automatic and only succeeds when a fresh `hf iclass rdbl`
+// after the write returns a Block 7 exactly equal to the written Blk7.
 async function handleIcsWriteIclass() {
   const key = selectedWriteKey()
   const blk7 = icsFields.value?.blk7
-  if (!key || !blk7) {
-    icsWriteInProgress.value = false
-    return
-  }
   icsWriteInProgress.value = true
-  icsWriteVerified.value = false
+  icsWriteStatus.value = ''
   try {
+    if (!key || !blk7) {
+      icsWriteStatus.value = 'VERIFY FAILED: missing write key or decoded Blk7; no write command sent.'
+      return
+    }
+    const expectedBlk7 = blk7.replace(/\s+/g, '').toUpperCase()
     await runAdvancedWithInputs('ics', `hf iclass wrbl --blk 7 -d ${blk7} -k ${key}`, [], false)
-    // Verify ONLY after write success (runAdvancedWithInputs throws on failure)
-    icsWriteVerified.value = true
-  } catch {
-    // Write failure: no verify, no second write, no key fallback.
-    icsWriteVerified.value = false
+    const read = await runAdvancedWithInputs('ics', `hf iclass rdbl --blk 7 -k ${key}`, [], false)
+    const readBlk7 = parseIclassRdblBlk7(read.output)
+    if (!readBlk7) {
+      icsWriteStatus.value = 'VERIFY FAILED: rdbl output does not contain a Block 7 hex value'
+      return
+    }
+    if (readBlk7 !== expectedBlk7) {
+      icsWriteStatus.value = `VERIFY FAILED: read Block 7 ${readBlk7} != written Blk7 ${expectedBlk7}`
+      return
+    }
+    icsWriteStatus.value = `VERIFY SUCCESS Blk7 ${readBlk7}`
+  } catch (e) {
+    icsWriteStatus.value = `VERIFY FAILED: ${errorMessage(e)}`
   } finally {
     icsWriteInProgress.value = false
   }
 }
 
-// Verify iCLASS Legacy write: hf iclass rdbl --blk 7 -k <selectedKey>
-async function handleIcsVerifyIclass() {
-  const key = selectedWriteKey()
-  if (!key) return
-  try {
-    await runAdvancedWithInputs('ics', `hf iclass rdbl --blk 7 -k ${key}`, [], false)
-  } catch {
-    // verify failure observed
-  }
-}
-
-// Write to T5577: lf hid clone -w H10301/H10302
-async function handleIcsWriteT5577(bitness: '26' | '37') {
+// Write to T5577: lf hid clone -w H10301/H10302, then a fresh lf hid reader.
+// Clone output alone is never proof; verification requires a fresh reader
+// format line with FC/CN equal to the decoded values (26-bit H10301) or CN
+// equal to the decoded ID/CN (37-bit H10302). Unsupported bit counts send no clone.
+async function handleIcsWriteT5577() {
+  const bit = icsFields.value?.bit ?? ''
   const fc = icsFields.value?.fc
   const id = icsFields.value?.id
-  if (!fc || !id) return
   icsWriteT5577InProgress.value = true
-  icsWriteT5577Verified.value = false
+  icsWriteStatus.value = ''
   try {
-    const cmd = bitness === '26'
+    if (bit !== '26' && bit !== '37') {
+      icsWriteStatus.value = `VERIFY FAILED: unsupported bit count ${bit || 'unknown'} for HID LF clone; no clone command sent.`
+      return
+    }
+    if (!fc || !id) {
+      icsWriteStatus.value = 'VERIFY FAILED: decoded FC/CN missing; no clone command sent.'
+      return
+    }
+    const bitness: '26' | '37' = bit === '26' ? '26' : '37'
+    const cloneCommand = bitness === '26'
       ? `lf hid clone -w H10301 --fc ${fc} --cn ${id}`
       : `lf hid clone -w H10302 --cn ${id}`
-    await runAdvancedWithInputs('ics', cmd, [], false)
-    icsWriteT5577Verified.value = true
-  } catch {
-    // Write failure: no verify, no second write, no key fallback.
-    icsWriteT5577Verified.value = false
+    await runAdvancedWithInputs('ics', cloneCommand, [], false)
+    const read = await runAdvancedWithInputs('ics', 'lf hid reader', [], false)
+    const parsed = parseHidReadback(read.output, bitness)
+    if (parsed.reason) {
+      icsWriteStatus.value = `VERIFY FAILED: ${parsed.reason}`
+      return
+    }
+    if (bitness === '26') {
+      if (parsed.readFc !== fc || parsed.readCn !== id) {
+        icsWriteStatus.value = `VERIFY FAILED: read FC ${parsed.readFc} CN ${parsed.readCn} != decoded FC ${fc} CN ${id}`
+        return
+      }
+    } else if (parsed.readCn !== id) {
+      icsWriteStatus.value = `VERIFY FAILED: read CN ${parsed.readCn} != decoded CN ${id}`
+      return
+    }
+    if (bitness === '26') {
+      icsWriteStatus.value = `VERIFY SUCCESS FC ${parsed.readFc} CN ${parsed.readCn}`
+    } else {
+      icsWriteStatus.value = `VERIFY SUCCESS CN ${parsed.readCn}`
+    }
+  } catch (e) {
+    icsWriteStatus.value = `VERIFY FAILED: ${errorMessage(e)}`
   } finally {
     icsWriteT5577InProgress.value = false
-  }
-}
-
-// Verify T5577 write: lf hid reader
-async function handleIcsVerifyT5577() {
-  try {
-    await runAdvancedWithInputs('ics', 'lf hid reader', [], false)
-  } catch {
-    // verify failure observed
   }
 }
 
@@ -1658,26 +1714,6 @@ async function handleIcsDetectTargetTag() {
     await runAdvancedWithInputs('ics', 'hf iclass info', [], false)
   } catch {
     // detect failure observed
-  }
-}
-
-// Write Solved to iCLASS Legacy using selected key only (from BRUTE solver).
-async function handleIcsWriteSolved() {
-  const key = selectedWriteKey()
-  const blk7 = icsFields.value?.blk7
-  if (!key || !blk7) {
-    icsWriteInProgress.value = false
-    return
-  }
-  icsWriteInProgress.value = true
-  icsWriteVerified.value = false
-  try {
-    await runAdvancedWithInputs('ics', `hf iclass wrbl --blk 7 -d ${blk7} -k ${key}`, [], false)
-    icsWriteVerified.value = true
-  } catch {
-    icsWriteVerified.value = false
-  } finally {
-    icsWriteInProgress.value = false
   }
 }
 
@@ -1842,7 +1878,7 @@ function buildDesfireFlags(sub: string): string {
 
 // ---------------------------------------------------------------------------
 // ICS DECODER: file save/load/export (proven backend: read_file / import_files / delete_path)
-// Hex export = raw wiedata bits. Binary export = wiedata decoded to bytes (base64 round-trip).
+// Hex export = Block 7 hex; binary export = raw wiedata bitstream as text (Phos5GUI export_raw_file).
 // Diag export = raw STATUS output. No mock/invented invoke.
 async function handleIcsSaveCapture() {
   const path = tabInput('ics', 'icsFilePath').trim()
@@ -1886,14 +1922,14 @@ async function handleIcsExportHex() {
     gui.setActionFeedback({ action: null, status: 'failed', command: 'ics export hex', output: '', error: 'Missing file path' })
     return
   }
-  const wiedata = icsFields.value?.wiedata ?? ''
-  if (!wiedata) {
+  const blk7 = icsFields.value?.blk7 ?? ''
+  if (!blk7) {
     gui.setActionFeedback({ action: null, status: 'failed', command: 'ics export hex', output: '', error: 'No capture to export — run RD -b first' })
     return
   }
   try {
-    await importFiles('workspace', '', [{ name: path, data: bytesToBase64(new TextEncoder().encode(wiedata)) }], true)
-    gui.setActionFeedback({ action: null, status: 'completed', command: 'ics export hex', output: `Exported hex ${path}`, error: null })
+    await importFiles('workspace', '', [{ name: path, data: bytesToBase64(new TextEncoder().encode(blk7)) }], true)
+    gui.setActionFeedback({ action: null, status: 'completed', command: 'ics export hex', output: `Exported Block 7 hex ${path}`, error: null })
   } catch (e) {
     gui.setActionFeedback({ action: null, status: 'failed', command: 'ics export hex', output: '', error: errorMessage(e) })
   }
@@ -1910,12 +1946,8 @@ async function handleIcsExportBinary() {
     gui.setActionFeedback({ action: null, status: 'failed', command: 'ics export binary', output: '', error: 'No capture to export — run RD -b first' })
     return
   }
-  const bytes = new Uint8Array(wiedata.length / 8)
-  for (let i = 0; i < wiedata.length / 8; i++) {
-    bytes[i] = parseInt(wiedata.substring(i * 8, i * 8 + 8), 2)
-  }
   try {
-    await importFiles('workspace', '', [{ name: path, data: bytesToBase64(bytes) }], true)
+    await importFiles('workspace', '', [{ name: path, data: bytesToBase64(new TextEncoder().encode(wiedata)) }], true)
     gui.setActionFeedback({ action: null, status: 'completed', command: 'ics export binary', output: `Exported binary ${path}`, error: null })
   } catch (e) {
     gui.setActionFeedback({ action: null, status: 'failed', command: 'ics export binary', output: '', error: errorMessage(e) })
@@ -2336,7 +2368,7 @@ function handleDesfireRun() {
 
         <!-- State B: Selected panel (controls at top, one raw output pane below) -->
         <div v-else class="advanced-panel">
-          <div v-if="panelTab" class="advanced-panel__controls">
+          <div v-if="panelTab && panelTab.id !== 'ics'" class="advanced-panel__controls">
             <!-- Tab-specific inputs -->
             <div v-if="panelTab.inputs.length > 0" class="advanced-inputs">
               <div class="advanced-inputs__label">Inputs</div>
@@ -2370,7 +2402,7 @@ function handleDesfireRun() {
             <!-- Button groups in Appendix A order -->
             <div v-if="panelTab.commands.length > 0" class="advanced-command-grid">
               <!-- Primary group -->
-              <div v-if="panelTab.commands.some(c => c.group === 'primary')" class="advanced-btn-group">
+<div v-if="panelTab.commands.some(c => c.group === 'primary')" class="advanced-btn-group">
                 <button
                   v-for="cmd in panelTab.commands.filter(c => c.group === 'primary')"
                   :key="cmd.id"
@@ -2565,222 +2597,106 @@ function handleDesfireRun() {
             </div>
           </div>
 
-          <!-- ICS DECODER: decoded fields + write flows (DIY default — Nikola control at bottom) -->
+          <!-- ICS DECODER: Phos5GUI order, DIY default, Nikola at bottom -->
           <div v-if="advancedPanel === 'ics'" class="ics-special-panel">
-            <!-- ICS decoded RD-b fields -->
-            <div v-if="icsFields" class="ics-fields">
-              <div class="ics-fields__label">RD-b decoded fields</div>
-              <div class="ics-fields__grid">
-                <div v-if="icsFields.bit" class="ics-field">
-                  <span class="ics-field__key">Bit#:</span>
-                  <span class="ics-field__value mono">{{ icsFields.bit }}</span>
-                </div>
-                <div v-if="icsFields.fc" class="ics-field">
-                  <span class="ics-field__key">FC#:</span>
-                  <span class="ics-field__value mono">{{ icsFields.fc }}</span>
-                </div>
-                <div v-if="icsFields.id" class="ics-field">
-                  <span class="ics-field__key">ID#:</span>
-                  <span class="ics-field__value mono">{{ icsFields.id }}</span>
-                </div>
-                <div v-if="icsFields.hex" class="ics-field">
-                  <span class="ics-field__key">Hex#:</span>
-                  <span class="ics-field__value mono">{{ icsFields.hex }}</span>
-                </div>
-                <div v-if="icsFields.blk7" class="ics-field">
-                  <span class="ics-field__key">Blk7#:</span>
-                  <span class="ics-field__value mono">{{ icsFields.blk7 }}</span>
-                </div>
-                <div v-if="icsFields.wiedata" class="ics-field">
-                  <span class="ics-field__key">Bits#/wiedata#:</span>
-                  <span class="ics-field__value mono">{{ icsFields.wiedata }}</span>
+            <!-- Compact command grid: Who / Read / STATUS / CLEAR / BITS / BRUTE / HELP -->
+            <div class="ics-compact-grid">
+              <button
+                v-for="cmd in icsPrimaryCommands"
+                :key="cmd.id"
+                class="advanced-btn ics-compact-btn"
+                :class="{ 'advanced-btn--disabled': !cmd.available }"
+                :disabled="!cmd.available || actionRunning || actionDisabled || gui.commandBusy"
+                :title="cmd.reason || ''"
+                @click="cmd.available ? runAdvancedWithInputs('ics', cmd.command, cmd.inputIds, cmd.preserveOutput) : null"
+              >
+                <span class="advanced-btn__label">{{ cmd.label }}</span>
+              </button>
+            </div>
+
+            <!-- Decoded Credential Card -->
+            <div class="ics-decoded-card">
+              <div class="ics-decoded-card__head">
+                <div class="ics-decoded-card__title">Decoded Credential Card</div>
+                <div class="ics-decoded-card__actions">
+                  <button class="btn btn--sm" @click="handleIcsSaveCapture">Save Capture</button>
+                  <button class="btn btn--sm" @click="handleIcsLoadFile">Load File</button>
+                  <label class="ics-file-field">
+                    <span class="ics-file-field__label">File path</span>
+                    <input
+                      class="ics-file-field__input"
+                      :value="tabInput('ics', 'icsFilePath')"
+                      @input="setTabInput('ics', 'icsFilePath', ($event.target as HTMLInputElement).value)"
+                      placeholder="e.g. ics/capture.txt"
+                    />
+                  </label>
                 </div>
               </div>
-            </div>
-
-            <!-- ICS single output pane (directly under decoded result) -->
-            <div v-if="advancedOutput !== null" class="advanced-output">
-              <div class="advanced-output__head">Output</div>
-              <div class="advanced-output__body mono">{{ advancedOutput }}</div>
-            </div>
-
-            <!-- ICS Provision Target Card -->
-            <div class="ics-provision">
-              <div class="ics-provision__label">Provision Target Card</div>
-              <div class="ics-provision__hint">Gated on valid Blk7 evidence. Detect Target Tag starts with card read, then searches for the target.</div>
-              <button class="btn btn--sm" :disabled="!icsFields?.blk7" @click="handleIcsDetectTargetTag">Detect Target Tag</button>
-              <div v-if="!icsFields?.blk7" class="ics-provision__hint ics-provision__hint--blocked">No Blk7 evidence — provisioning blocked.</div>
-            </div>
-
-            <!-- ICS Write Solved to iCLASS Legacy (BRUTE solver) -->
-            <div v-if="bruteCandidates.length > 0 && icsFields?.blk7" class="ics-write-solved">
-              <div class="ics-write__label">Write Solved to iCLASS Legacy</div>
-              <div class="ics-write__key-selector">
-                <span class="ics-write__key-label">Write key (selected-key-only, no fallback):</span>
-                <select
-                  class="ics-write__key-select"
-                  :value="icsWriteKey"
-                  @change="icsWriteKey = ($event.target as HTMLSelectElement).value as 'AEA684A6DAB23278' | '2020666666668888' | 'custom'"
-                >
-                  <option value="AEA684A6DAB23278">HID Standard Master (AEA684A6DAB23278)</option>
-                  <option value="2020666666668888">iCopy-X DRM Master (2020666666668888)</option>
-                  <option value="custom">Custom Key</option>
-                </select>
-                <input
-                  v-if="icsWriteKey === 'custom'"
-                  class="ics-write__custom-key"
-                  :value="icsCustomKey"
-                  @input="icsCustomKey = ($event.target as HTMLInputElement).value"
-                  placeholder="Custom key hex"
-                />
-              </div>
-              <button
-                class="btn btn--primary btn--sm"
-                :disabled="icsWriteInProgress || actionRunning || actionDisabled || gui.commandBusy"
-                @click="handleIcsWriteSolved"
-              >
-                {{ icsWriteInProgress ? 'Writing Solved...' : 'Write Solved to iCLASS Legacy' }}
-              </button>
-              <div class="ics-write__hint">Write Solved uses the selected key only (no automatic fallback). Verify runs only after write success. Trusts decoder fields, never wipes RD output/parsed fields.</div>
-            </div>
-
-            <!-- ICS Write to iCLASS Legacy / T5577 -->
-            <div v-if="icsFields?.blk7" class="ics-write">
-              <div class="ics-write__label">Write to iCLASS Legacy / T5577</div>
-              <div class="ics-write__key-selector">
-                <span class="ics-write__key-label">Write key (selected-key-only, no fallback):</span>
-                <select
-                  class="ics-write__key-select"
-                  :value="icsWriteKey"
-                  @change="icsWriteKey = ($event.target as HTMLSelectElement).value as 'AEA684A6DAB23278' | '2020666666668888' | 'custom'"
-                >
-                  <option value="AEA684A6DAB23278">HID Standard Master (AEA684A6DAB23278)</option>
-                  <option value="2020666666668888">iCopy-X DRM Master (2020666666668888)</option>
-                  <option value="custom">Custom Key</option>
-                </select>
-                <input
-                  v-if="icsWriteKey === 'custom'"
-                  class="ics-write__custom-key"
-                  :value="icsCustomKey"
-                  @input="icsCustomKey = ($event.target as HTMLInputElement).value"
-                  placeholder="Custom key hex"
-                />
-              </div>
-              <div class="ics-write__inputs">
-                <div class="ics-write-field">
-                  <label class="ics-write-field__label">Blk7 hex (from decoded fields above):</label>
-                  <input class="ics-write-field__input" :value="icsFields.blk7" readonly />
+              <div v-if="icsFields" class="ics-decoded-card__body">
+                <div class="ics-decoded-card__primary">
+                  <div class="ics-decoded-card__field">
+                    <span class="ics-decoded-card__label">Card ID</span>
+                    <span class="ics-decoded-card__value ics-decoded-card__value--large mono">{{ icsFields.id || '—' }}</span>
+                  </div>
+                  <div class="ics-decoded-card__field">
+                    <span class="ics-decoded-card__label">Facility Code</span>
+                    <span class="ics-decoded-card__value mono">{{ icsFields.fc || '—' }}</span>
+                  </div>
+                  <div class="ics-decoded-card__field">
+                    <span class="ics-decoded-card__label">Format / Bit Count</span>
+                    <span class="ics-decoded-card__value mono">{{ icsFields.bit ? `${icsFields.bit}-bit` : '—' }}</span>
+                  </div>
+                </div>
+                <div class="ics-decoded-card__field">
+                  <span class="ics-decoded-card__label">Block 7 Hex</span>
+                  <span class="ics-decoded-card__value mono">{{ icsFields.blk7 || '—' }}</span>
+                </div>
+                <div class="ics-decoded-card__field">
+                  <span class="ics-decoded-card__label">Raw Binary Bitstream</span>
+                  <span class="ics-decoded-card__value mono ics-decoded-card__bits">{{ icsFields.wiedata || '—' }}</span>
                 </div>
               </div>
-              <button
-                class="btn btn--primary btn--sm"
-                :disabled="icsWriteInProgress || actionRunning || actionDisabled || gui.commandBusy"
-                @click="handleIcsWriteIclass"
-              >
-                {{ icsWriteInProgress ? 'Writing...' : 'Write to iCLASS Legacy' }}
-              </button>
-              <button
-                class="btn btn--sm"
-                :disabled="!icsWriteVerified || actionRunning || actionDisabled || gui.commandBusy"
-                @click="handleIcsVerifyIclass"
-              >
-                {{ icsWriteVerified ? 'Verified' : 'Verify after write' }}
-              </button>
-              <div class="ics-write__hint">Write uses the selected key only (no automatic fallback). Verify runs only after write success. No second write on failure.</div>
+              <div v-else class="ics-decoded-card__empty">Read a card to populate the decoded credential card.</div>
             </div>
 
-            <!-- ICS Write to T5577 26-bit / 37-bit -->
-            <div v-if="icsFields?.fc && icsFields?.id" class="ics-write-t5577">
-              <div class="ics-write__label">Write to T5577 (from decoded fields)</div>
-              <div class="ics-write__inputs">
-                <div class="ics-write-field">
-                  <label class="ics-write-field__label">FC:</label>
-                  <input class="ics-write-field__input" :value="icsFields.fc" readonly />
-                </div>
-                <div class="ics-write-field">
-                  <label class="ics-write-field__label">CN/ID:</label>
-                  <input class="ics-write-field__input" :value="icsFields.id" readonly />
-                </div>
-              </div>
-              <button
-                class="btn btn--sm"
-                :disabled="icsWriteT5577InProgress || actionRunning || actionDisabled || gui.commandBusy"
-                @click="handleIcsWriteT5577('26')"
-              >
-                {{ icsWriteT5577InProgress ? 'Writing...' : 'Write T5577 26-bit (H10301)' }}
-              </button>
-              <button
-                class="btn btn--sm"
-                :disabled="icsWriteT5577InProgress || actionRunning || actionDisabled || gui.commandBusy"
-                @click="handleIcsWriteT5577('37')"
-              >
-                {{ icsWriteT5577InProgress ? 'Writing...' : 'Write T5577 37-bit (H10302)' }}
-              </button>
-              <button
-                class="btn btn--sm"
-                :disabled="!icsWriteT5577Verified || actionRunning || actionDisabled || gui.commandBusy"
-                @click="handleIcsVerifyT5577"
-              >
-                {{ icsWriteT5577Verified ? 'Verified' : 'Verify after T5577 write' }}
-              </button>
-              <div class="ics-write__hint">Write uses decoded FC/CN from RD-b fields. Verify reader only after write success. No second write.</div>
-            </div>
-
-            <!-- ICS Copy Hex / Copy Binary (local) -->
-            <div v-if="icsFields?.wiedata" class="ics-copy">
+            <!-- Copy / export -->
+            <div class="ics-copy-row">
               <button class="btn btn--sm" @click="copyIcsHex">Copy Hex</button>
               <button class="btn btn--sm" @click="copyIcsBinary">Copy Binary</button>
-              <button class="btn btn--sm" @click="copyIcsFormatDef">Copy Format Def</button>
-              <span class="ics-copy__hint">Local clipboard copy only.</span>
-            </div>
-
-            <!-- ICS file save/load/export -->
-            <div class="ics-file-ops">
-              <button class="btn btn--sm" @click="handleIcsSaveCapture">Save Capture</button>
-              <button class="btn btn--sm" @click="handleIcsLoadFile">Load File</button>
               <button class="btn btn--sm" @click="handleIcsExportHex">Export Hex File</button>
               <button class="btn btn--sm" @click="handleIcsExportBinary">Export Binary File</button>
             </div>
 
-            <!-- ICS Signal Health & Diagnostics -->
+            <!-- Signal Health & Diagnostics (collapsed) -->
             <div class="ics-signal-health">
               <div class="ics-signal-health__label">
                 Signal Health & Diagnostics
-                <button class="btn btn--ghost btn--xs" @click="icsSignalHealthExpanded = !icsSignalHealthExpanded" style="float:right;">
+                <button class="btn btn--ghost btn--xs" @click="icsSignalHealthExpanded = !icsSignalHealthExpanded">
                   {{ icsSignalHealthExpanded ? 'Hide' : 'Show' }}
                 </button>
               </div>
               <div v-if="icsSignalHealthExpanded">
                 <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd raw STATUS', [], false)">Fetch Telemetry (STATUS)</button>
                 <button class="btn btn--sm" @click="handleIcsExportDiag">Export Diag Log</button>
-                <div class="ics-signal-health__hint">Export writes ICS capture/diag to the file path input.</div>
               </div>
             </div>
 
-            <!-- ICS BRUTE panel (preserves RD output/fields) -->
-            <div v-if="advancedPanel === 'ics'" class="brute-panel">
+            <!-- BRUTE Solver (collapsed) -->
+            <div class="brute-panel">
               <div class="brute-panel__label">
-                BRUTE format analysis
-                <button class="btn btn--ghost btn--xs" @click="bruteSolverExpanded = !bruteSolverExpanded" style="float:right;">
+                BRUTE Solver
+                <button class="btn btn--ghost btn--xs" @click="bruteSolverExpanded = !bruteSolverExpanded">
                   {{ bruteSolverExpanded ? 'Hide' : 'Show' }}
                 </button>
               </div>
               <div v-if="bruteSolverExpanded" class="brute-inputs">
                 <div class="brute-field">
                   <label class="brute-field__label">Printed Card ID</label>
-                  <input
-                    class="brute-field__input"
-                    v-model="brutePrintedCn"
-                    placeholder="e.g., 2493837"
-                  />
+                  <input v-model="brutePrintedCn" class="brute-field__input" placeholder="e.g., 2493837" />
                 </div>
                 <div class="brute-field">
                   <label class="brute-field__label">Printed Facility Code (opt)</label>
-                  <input
-                    class="brute-field__input"
-                    v-model="brutePrintedFc"
-                    placeholder="e.g., 890"
-                  />
+                  <input v-model="brutePrintedFc" class="brute-field__input" placeholder="e.g., 890" />
                 </div>
                 <button
                   class="btn btn--primary btn--sm"
@@ -2792,10 +2708,7 @@ function handleDesfireRun() {
               </div>
               <div v-if="bruteStatus" class="brute-status">{{ bruteStatus }}</div>
               <div v-if="bruteCandidates.length > 0" class="brute-candidates">
-                <select
-                  class="brute-select"
-                  v-model="bruteSelectedIdx"
-                >
+                <select v-model="bruteSelectedIdx" class="brute-select">
                   <option v-for="(c, i) in bruteCandidates" :key="i" :value="i">
                     Candidate {{ i + 1 }}: CN @ offset {{ c.cn_start }} (len {{ c.cn_len }}, val {{ c.cn_val }}) | {{ c.fc_start !== undefined ? 'FC @ ' + c.fc_start + ' (len ' + c.fc_len + ', val ' + c.fc_val + ')' : 'FC: unknown' }}
                   </option>
@@ -2805,16 +2718,75 @@ function handleDesfireRun() {
                 <span class="brute-format__label">Format:</span>
                 <span class="brute-format__value mono">{{ bruteFormatDef }}</span>
               </div>
-              <div v-if="advancedPanel === 'ics' && !bruteRunning && bruteStatus?.startsWith('[!]') && !bruteCandidates.length" class="brute-disabled">
-                <span class="brute-disabled__text">Host-side candidate analysis only. Hardware BRUTE command available via BRUTE button above.</span>
+            </div>
+
+            <!-- Provision Target Card -->
+            <div class="ics-provision">
+              <div class="ics-provision__label">Provision Target Card</div>
+              <div class="ics-provision__status">
+                {{ icsFields?.blk7 ? 'Blk7 ready — target detection available.' : 'No Blk7 evidence — provisioning blocked.' }}
+              </div>
+              <button class="btn btn--sm" :disabled="!icsFields?.blk7" @click="handleIcsDetectTargetTag">Detect Target Tag</button>
+            </div>
+
+            <!-- Write key (selected-key-only, no fallback) -->
+            <div class="ics-write-key-row">
+              <label class="ics-write-key-label">Write key</label>
+              <select
+                class="ics-write-key-select"
+                :value="icsWriteKey"
+                @change="icsWriteKey = ($event.target as HTMLSelectElement).value as 'AEA684A6DAB23278' | '2020666666668888' | 'custom'"
+              >
+                <option value="AEA684A6DAB23278">HID Standard Master</option>
+                <option value="2020666666668888">iCopy-X DRM Master</option>
+                <option value="custom">Custom Key</option>
+              </select>
+              <input
+                v-if="icsWriteKey === 'custom'"
+                v-model="icsCustomKey"
+                class="ics-write-key-custom"
+                placeholder="Custom key hex"
+              />
+            </div>
+
+            <!-- Write to iCLASS Legacy (HF) / Write to T5577 (LF) -->
+            <div class="ics-write-grid">
+              <div class="ics-write-card">
+                <div class="ics-write-card__label">Write to iCLASS Legacy (HF)</div>
+                <button
+                  class="btn btn--primary btn--sm"
+                  :disabled="icsWriteInProgress || icsWriteT5577InProgress || actionRunning || actionDisabled || gui.commandBusy || !icsFields?.blk7"
+                  @click="handleIcsWriteIclass"
+                >
+                  {{ icsWriteInProgress ? 'Writing...' : 'Write to iCLASS Legacy (HF)' }}
+                </button>
+              </div>
+              <div class="ics-write-card">
+                <div class="ics-write-card__label">Write to T5577 (LF)</div>
+                <div class="ics-write-card__meta">Format: {{ icsFields?.bit ? `${icsFields.bit}-bit` : '—' }}</div>
+                <button
+                  class="btn btn--primary btn--sm"
+                  :disabled="icsWriteT5577InProgress || icsWriteInProgress || actionRunning || actionDisabled || gui.commandBusy || !icsFields?.fc || !icsFields?.id"
+                  @click="handleIcsWriteT5577"
+                >
+                  {{ icsWriteT5577InProgress ? 'Writing...' : 'Write to T5577 (LF)' }}
+                </button>
               </div>
             </div>
 
-            <!-- Nikola Decoder (collapsed at bottom — DIY is default, no top dropdown) -->
+            <div v-if="icsWriteStatus" class="ics-write-status">{{ icsWriteStatus }}</div>
+
+            <!-- Single OUTPUT at bottom of the main ICS flow -->
+            <div v-if="advancedOutput !== null" class="advanced-output ics-output">
+              <div class="advanced-output__head">Output</div>
+              <div class="advanced-output__body mono">{{ advancedOutput }}</div>
+            </div>
+
+            <!-- Nikola Decoder (collapsed at very bottom — DIY default) -->
             <div class="ics-nikola-decoder">
               <div class="ics-nikola-decoder__label">
                 Nikola Decoder
-                <button class="btn btn--ghost btn--xs" @click="icsNikolaExpanded = !icsNikolaExpanded" style="float:right;">
+                <button class="btn btn--ghost btn--xs" @click="icsNikolaExpanded = !icsNikolaExpanded">
                   {{ icsNikolaExpanded ? 'Hide' : 'Show' }}
                 </button>
               </div>
@@ -2826,13 +2798,9 @@ function handleDesfireRun() {
                 >
                   {{ tabInput('ics', 'nikolaMode') === 'on' ? 'Nikola ON — ARM/READ shown' : 'Nikola OFF — DIY passthrough' }}
                 </button>
-                <div class="ics-nikola__hint">
-                  {{ tabInput('ics', 'nikolaMode') === 'on' ? 'ARM and READ use host-side decode only.' : 'DIY behavior: raw bitstream passes through without Nikola decoding.' }}
-                </div>
                 <div v-if="tabInput('ics', 'nikolaMode') === 'on'" class="ics-nikola-commands">
                   <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd rd -b', [], false)">ARM</button>
                   <button class="btn btn--sm" @click="runAdvancedWithInputs('ics', 'pm5 icsd rd -b', [], false)">READ</button>
-                  <span class="ics-nikola__hint">ARM and READ use host-side decode only. Available when Nikola is ON.</span>
                 </div>
               </div>
             </div>
@@ -3724,6 +3692,272 @@ function handleDesfireRun() {
   color: var(--text);
   font-family: var(--font-mono);
   word-break: break-all;
+}
+
+/* ICS DECODER: Phos5GUI order (DIY default, Nikola at bottom) */
+.ics-special-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ics-compact-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ics-compact-btn {
+  padding: 6px 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ics-decoded-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-inset);
+  border: 1px solid var(--border);
+}
+
+.ics-decoded-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ics-decoded-card__title {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--faint);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.ics-decoded-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ics-file-field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ics-file-field__label {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.ics-file-field__input {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  min-width: 180px;
+}
+
+.ics-decoded-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ics-decoded-card__primary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ics-decoded-card__field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+}
+
+.ics-decoded-card__label {
+  font-size: 9px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.ics-decoded-card__value {
+  font-size: 12px;
+  color: var(--text);
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+.ics-decoded-card__value--large {
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.ics-decoded-card__bits {
+  max-height: 96px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.ics-decoded-card__empty {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ics-copy-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ics-signal-health__label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--faint);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.ics-provision__label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--faint);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin: 0 0 4px;
+}
+
+.ics-provision__status {
+  font-size: 11px;
+  color: var(--text-soft);
+  margin: 0 0 6px;
+}
+
+.ics-write-key-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ics-write-key-label {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.ics-write-key-select,
+.ics-write-key-custom {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+}
+
+.ics-write-key-custom {
+  min-width: 160px;
+}
+
+.ics-write-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ics-write-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-inset);
+  border: 1px solid var(--border);
+}
+
+.ics-write-card__label {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ics-write-card__meta {
+  font-size: 10px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+}
+
+.ics-write-status {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ics-output {
+  margin-top: 0;
+}
+
+.ics-nikola-decoder {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-inset);
+  border: 1px solid var(--border);
+}
+
+.ics-nikola-decoder__label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--faint);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.ics-nikola-commands {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .ics-compact-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .ics-decoded-card__primary {
+    grid-template-columns: 1fr;
+  }
+
+  .ics-write-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* ICS DECODER BRUTE panel (phos5gui IcsDecoderPanel.tsx:579-701 ground truth) */
